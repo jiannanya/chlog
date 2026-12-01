@@ -1,0 +1,168 @@
+diff --git a/include/chlog/chlog.hpp b/include/chlog/chlog.hpp
+index afd753c..db41e4a 100644
+--- a/include/chlog/chlog.hpp
++++ b/include/chlog/chlog.hpp
+@@ -1021,24 +1021,28 @@ inline void append_json_escaped(Output& out, std::string_view s) {
+         }
+         if (pos == s.size()) break;
+         if (pos != begin) out.append(s.data() + begin, pos - begin);
+-        const auto c = static_cast<unsigned char>(s[pos++]);
+-        char escaped = 0;
+-        switch (c) {
+-            case '"': escaped = '"'; break;
+-            case '\\': escaped = '\\'; break;
+-            case '\b': escaped = 'b'; break;
+-            case '\f': escaped = 'f'; break;
+-            case '\n': escaped = 'n'; break;
+-            case '\r': escaped = 'r'; break;
+-            case '\t': escaped = 't'; break;
+-            default:
+-                const char bytes[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
++        // Consecutive escapes need no ordinary-text scan between bytes.
++        do {
++            const auto c = static_cast<unsigned char>(s[pos++]);
++            char escaped = 0;
++            switch (c) {
++                case '"': escaped = '"'; break;
++                case '\\': escaped = '\\'; break;
++                case '\b': escaped = 'b'; break;
++                case '\f': escaped = 'f'; break;
++                case '\n': escaped = 'n'; break;
++                case '\r': escaped = 'r'; break;
++                case '\t': escaped = 't'; break;
++                default:
++                    const char bytes[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
++                    out.append(bytes, sizeof(bytes));
++            }
++            if (escaped) {
++                const char bytes[] = {'\\', escaped};
+                 out.append(bytes, sizeof(bytes));
+-        }
+-        if (escaped) {
+-            const char bytes[] = {'\\', escaped};
+-            out.append(bytes, sizeof(bytes));
+-        }
++            }
++        } while (pos < s.size() && (static_cast<unsigned char>(s[pos]) < 0x20 ||
++                                   s[pos] == '"' || s[pos] == '\\'));
+         begin = pos;
+     }
+     if (pos != begin) out.append(s.data() + begin, pos - begin);
+@@ -1069,27 +1073,38 @@ inline std::string thread_id_string(std::thread::id tid) {
+ }
+ 
+ inline const std::string& cached_thread_id(std::thread::id tid) {
+-    // Async batches interleave producer IDs. Keep a bounded working set so a
+-    // change of producer does not construct an iostream for every record. The
+-    // most recent entry remains the first check on the single-producer path.
+-    struct entry { std::thread::id id{}; std::string text; };
+-    thread_local std::array<entry, 16> cache;
+-    thread_local std::size_t recent = 0, count = 0, next = 0;
+-    if (count && cache[recent].id == tid) return cache[recent].text;
+-    for (std::size_t i = 0; i < count; ++i) {
++    // A small open-addressed cache bounds both memory and lookup work. In
++    // particular, >16 interleaved producers must not evict every preceding ID.
++    // Keep the last-hit check ahead of hashing for single-producer batches.
++    struct entry { std::thread::id id{}; std::string text; bool valid = false; };
++    constexpr std::size_t capacity = 64;
++    thread_local entry* recent = nullptr;
++    if (recent && recent->id == tid) return recent->text;
++    thread_local std::array<entry, capacity> cache;
++    // std::hash is portable, but may leave aligned native IDs in the low bits.
++    // Mix before selecting a slot; never assume the representation of thread::id.
++    auto hash = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(tid));
++    hash ^= hash >> 33;
++    hash *= 0xff51afd7ed558ccdULL;
++    hash ^= hash >> 33;
++    const auto first = static_cast<std::size_t>(hash & (capacity - 1));
++    auto index = first;
++    for (std::size_t probe = 0; probe < capacity; ++probe) {
++        const auto i = (first + probe) & (capacity - 1);
++        if (!cache[i].valid) { index = i; break; }
+         if (cache[i].id == tid) {
+-            recent = i;
+-            return cache[i].text;
++            recent = &cache[i];
++            return recent->text;
+         }
+     }
+     auto text = thread_id_string(tid); // Complete before replacing a valid entry.
+-    const auto index = next;
++    // Once full, replace the home slot. There are no holes, so a full probe
++    // still finds displaced entries, including when several IDs hash alike.
+     cache[index].text = std::move(text);
+     cache[index].id = tid;
+-    recent = index;
+-    next = (next + 1) % cache.size();
+-    if (count < cache.size()) ++count;
+-    return cache[index].text;
++    cache[index].valid = true;
++    recent = &cache[index];
++    return recent->text;
+ }
+ 
+ inline std::string json_escape(std::string_view s) {
+@@ -1970,12 +1985,19 @@ public:
+     }
+     // Blocks until at least one task is available or the queue stops. Returns 0
+     // only once the queue has stopped and drained. The drained tasks are counted
+-    // as active until the caller reports them with finish_batch().
+-    std::size_t pop_batch(sink_task* out, std::size_t max) {
++    // as active until the caller reports them with finish_batch() or the next
++    // pop_batch()'s completed argument. Use exactly one completion path per batch.
++    std::size_t pop_batch(sink_task* out, std::size_t max, std::size_t completed = 0) {
+         for (unsigned retry = 0; retry < 32; ++retry) {
+-            if (hint_.load(std::memory_order_relaxed)) {
++            if (completed || hint_.load(std::memory_order_relaxed)) {
+                 std::unique_lock<spin_mutex> lock(mutex_);
++                // Retire the previous batch and take the next under one lock.
++                // Account for completion before parking, so idle barriers also
++                // finish when no more work arrives.
++                active_ -= completed;
++                completed = 0;
+                 const auto n = drain(out, max);
++                if (active_ == 0 && pending_ == 0 && idle_waiters_ != 0) idle_.notify_all();
+                 const bool wake = n != 0 && space_waiters_ != 0;
+                 lock.unlock();
+                 if (wake) space_.notify_all();
+@@ -2032,12 +2054,13 @@ private:
+     // Requires the lock. Copies up to `max` tasks out, oldest first, and moves
+     // them from the pending count to the active count.
+     std::size_t drain(sink_task* out, std::size_t max) {
+-        std::size_t count = 0;
+-        while (count < max && pending_ != 0) {
+-            out[count++] = buffer_[head_];
+-            head_ = head_ + 1 == capacity_ ? 0 : head_ + 1;
+-            --pending_;
+-        }
++        const auto count = (std::min)(max, pending_);
++        const auto first = (std::min)(count, capacity_ - head_);
++        std::copy_n(buffer_.data() + head_, first, out);
++        std::copy_n(buffer_.data(), count - first, out + first);
++        head_ += first;
++        if (head_ == capacity_) head_ = count - first;
++        pending_ -= count;
+         active_ += count;
+         // Only this thread pushes the hint back down, and it holds the lock, so
+         // no producer can be interleaved between the test and the store.
+@@ -2770,8 +2793,10 @@ private:
+     void parallel_worker() {
+         auto& pool = *parallel_;
+         std::array<detail::sink_task, detail::sink_batch_max> batch{};
++        std::size_t completed = 0;
+         for (;;) {
+-            const auto n = pool.tasks->pop_batch(batch.data(), batch.size());
++            const auto n = pool.tasks->pop_batch(batch.data(), batch.size(), completed);
++            completed = 0;
+             if (n == 0) {
+                 if (pool.stop.load(std::memory_order_acquire)) break;
+                 continue;
+@@ -2782,7 +2807,7 @@ private:
+                 if (task.job->flush_event) flush_one(*task.output);
+                 finish_job(pool, *task.job);
+             }
+-            pool.tasks->finish_batch(n);
++            completed = n;
+         }
+     }
+     template <class Event>

@@ -1,0 +1,24 @@
+PADDED_FORMAT payload=1024 iterations=20000 allocations=0 allocated_bytes=0
+FILE_BUFFER capacity=4096 phase=initial allocations=1 allocated_bytes=4096
+FILE_BUFFER capacity=4096 phase=growth allocations=0 allocated_bytes=0
+FILE_BUFFER capacity=65536 phase=initial allocations=1 allocated_bytes=4096
+FILE_BUFFER capacity=65536 phase=growth allocations=1 allocated_bytes=65536
+FORMAT payload=64 iterations=20000 allocations=0 allocated_bytes=0 bytes=1580000
+FORMAT payload=1024 iterations=20000 allocations=0 allocated_bytes=0 bytes=20780000
+FORMAT payload=16384 iterations=20000 allocations=40000 allocated_bytes=819440000 bytes=327980000
+RENDER pattern={msg} iterations=20000 seconds=0.000460709 allocations=20000 bytes=1092000
+BUFFER pattern={msg} payload=128 iterations=20000 seconds=0.000117542 allocations=0 allocated_bytes=0 bytes=3672129
+BUFFER pattern={msg} payload=1024 iterations=20000 seconds=0.0002915 allocations=0 allocated_bytes=0 bytes=24173154
+RENDER pattern=[{date} {time}.{ms}][{lvl}][{name}] {msg} iterations=20000 seconds=0.000802708 allocations=20000 bytes=2079000
+BUFFER pattern=[{date} {time}.{ms}][{lvl}][{name}] {msg} payload=128 iterations=20000 seconds=0.000267792 allocations=0 allocated_bytes=0 bytes=5599176
+BUFFER pattern=[{date} {time}.{ms}][{lvl}][{name}] {msg} payload=1024 iterations=20000 seconds=0.000455833 allocations=0 allocated_bytes=0 bytes=27040248
+RENDER pattern={json} iterations=20000 seconds=0.00142983 allocations=20000 bytes=3974890
+BUFFER pattern={json} payload=128 iterations=20000 seconds=0.000791667 allocations=0 allocated_bytes=0 bytes=9304043
+BUFFER pattern={json} payload=1024 iterations=20000 seconds=0.00139471 allocations=0 allocated_bytes=0 bytes=32554092
+MEMORY queue_capacity=65536 allocated_bytes=4736064 allocations=10
+ASYNC_NAME iterations=20000 allocated_bytes=0 allocations=0 processed=20001
+REGISTRATION sinks=16 allocated_bytes=2656 allocations=47
+REGISTRATION sinks=256 allocated_bytes=42976 allocations=767
+REGISTRATION sinks=1024 allocated_bytes=172000 allocations=3071
+END_TO_END case=sync_pattern iterations=20000 seconds=0.00205913 bytes=2028890
+END_TO_END case=async_pattern iterations=20000 seconds=0.00200025 bytes=2028890

@@ -79,6 +79,41 @@ public:
 
 int main(int argc, char** argv) {
     const auto iterations = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 100000;
+    {
+        chlog::logger_config config;
+        config.single_threaded = true; config.pattern = "{msg}";
+        chlog::logger logger(config);
+        auto output = std::make_shared<format_count_sink>(); logger.add_sink(output);
+        const std::string message(1024, 'x');
+        allocation_count = allocated_bytes = 0; track_allocations = true;
+        for (std::uint64_t i = 0; i < iterations; ++i) logger.info("[{:>1028}]", message);
+        track_allocations = false;
+        std::cout << "PADDED_FORMAT payload=1024 iterations=" << iterations
+                  << " allocations=" << allocation_count << " allocated_bytes=" << allocated_bytes << '\n';
+        if (allocation_count || output->bytes != iterations * 1030) return 1;
+    }
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("chlog-allocation-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directory(directory);
+    struct cleanup { std::filesystem::path path; ~cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); } } clean{directory};
+    for (std::size_t capacity : {4096u, 65536u}) {
+        chlog::detail::file_writer file(capacity);
+        file.open(directory / std::to_string(capacity));
+        const std::string payload(5000, 'x');
+        allocation_count = allocated_bytes = 0; track_allocations = true;
+        file.write("x", 1);
+        track_allocations = false;
+        std::cout << "FILE_BUFFER capacity=" << capacity << " phase=initial allocations=" << allocation_count
+                  << " allocated_bytes=" << allocated_bytes << '\n';
+        if (allocation_count != 1 || allocated_bytes != 4096) return 1;
+        allocation_count = allocated_bytes = 0; track_allocations = true;
+        file.write(payload.data(), payload.size());
+        track_allocations = false;
+        std::cout << "FILE_BUFFER capacity=" << capacity << " phase=growth allocations=" << allocation_count
+                  << " allocated_bytes=" << allocated_bytes << '\n';
+        if (allocated_bytes != (capacity > 4096 ? capacity : 0)) return 1;
+        file.close();
+    }
     for (auto size : {64u, 1024u, 16384u}) {
         chlog::logger_config config;
         config.single_threaded = true;

@@ -103,6 +103,35 @@ chlog::logger_config config() {
 
 void formatting() {
     {
+        const std::array<std::string, 5> patterns{
+            "[{date} {time}.{ms}][{lvl}][{name}] {msg}",
+            "[{date} {time}.{ms}][{lvl}][tid={tid}][{name}] {msg}",
+            "{msg}", "{json}", "custom:{msg}"};
+        chlog::log_event event;
+        event.ts = std::chrono::system_clock::time_point{} - 1ms;
+        event.lvl = chlog::level::error;
+        event.tid = std::this_thread::get_id();
+        event.name = "name"; event.payload = std::string("x\0y", 3);
+        recording_sink renderer;
+        std::set<std::string> allowed;
+        for (const auto& pattern : patterns) {
+            const chlog::detail::compiled_pattern reference(pattern);
+            const auto expected = reference.render(event);
+            renderer.set_pattern(pattern);
+            CHECK(renderer.format(event) == expected && renderer.buffered(event) == expected);
+            allowed.insert(expected);
+        }
+        std::atomic<bool> valid{true};
+        auto render = [&] {
+            for (int i = 0; i < 2000; ++i)
+                if (!allowed.contains(renderer.format(event)) || !allowed.contains(renderer.buffered(event))) valid = false;
+        };
+        std::thread first(render), second(render);
+        for (int i = 0; i < 2000; ++i) renderer.set_pattern(patterns[i % patterns.size()]);
+        first.join(); second.join();
+        CHECK(valid);
+    }
+    {
         std::ostringstream captured;
         struct restore_stream {
             std::streambuf* previous;
@@ -131,13 +160,54 @@ void formatting() {
         "\\b", "\\t", "\\n", "\\u000B", "\\f", "\\r", "\\u000E", "\\u000F",
         "\\u0010", "\\u0011", "\\u0012", "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017",
         "\\u0018", "\\u0019", "\\u001A", "\\u001B", "\\u001C", "\\u001D", "\\u001E", "\\u001F"};
-    for (std::size_t offset = 0; offset < 24; ++offset) for (unsigned byte = 0; byte < 256; ++byte) {
+    for (std::size_t offset = 0; offset < 80; ++offset) for (unsigned byte = 0; byte < 256; ++byte) {
         const std::string prefix(offset, 'a');
         const std::string raw(1, static_cast<char>(byte));
         const std::string escaped = byte < 32 ? std::string(controls[byte])
                                   : byte == '"' ? "\\\"" : byte == '\\' ? "\\\\" : raw;
-        for (auto suffix : {"", "abcdefghijk"})
+        for (auto suffix : {"", "abcdefghijk"}) {
             CHECK(chlog::json_escape(prefix + raw + suffix) == prefix + escaped + suffix);
+            chlog::detail::text_buffer buffer;
+            buffer += "existing:";
+            chlog::detail::append_json_escaped(buffer, prefix + raw + suffix);
+            CHECK(buffer.view() == "existing:" + prefix + escaped + suffix);
+        }
+    }
+    {
+        std::string raw, expected = "prefix:";
+        for (unsigned i = 0; i < 4096; ++i) {
+            const auto byte = i % 256;
+            raw += static_cast<char>(byte);
+            if (byte < 32) expected += controls[byte];
+            else if (byte == '"') expected += "\\\"";
+            else if (byte == '\\') expected += "\\\\";
+            else expected += static_cast<char>(byte);
+        }
+        chlog::detail::text_buffer buffer;
+        buffer += "prefix:";
+        chlog::detail::append_json_escaped(buffer, raw);
+        CHECK(buffer.view() == expected);
+        CHECK("prefix:" + chlog::json_escape(raw) == expected);
+    }
+    // Exercise the packed mask across 16-byte lanes, including the transition
+    // from eight sparse escapes to a dense block and a final partial block.
+    for (unsigned count : {1u, 7u, 8u, 9u}) {
+        std::string raw(195, 'x'), expected;
+        constexpr std::size_t offsets[] = {0, 7, 15, 16, 31, 32, 48, 63, 17};
+        for (std::size_t block : {0u, 128u})
+            for (unsigned j = 0; j < count; ++j)
+                raw[block + offsets[j]] = static_cast<char>(j);
+        raw.back() = '"';
+        for (unsigned char c : raw) {
+            if (c < 32) expected += controls[c];
+            else if (c == '"') expected += "\\\"";
+            else expected += static_cast<char>(c);
+        }
+        chlog::detail::text_buffer buffer;
+        buffer += "before";
+        chlog::detail::append_json_escaped(buffer, raw);
+        CHECK(buffer.view() == "before" + expected);
+        CHECK(chlog::json_escape(raw) == expected);
     }
     recording_sink buffer_test;
     chlog::log_event buffer_event;
@@ -255,6 +325,13 @@ void formatting() {
     CHECK(renderer.format(e) == "[" + calendar + "]|" + calendar + "|{unknown}");
     CHECK(renderer.buffered(e) == "[" + calendar + "]|" + calendar + "|{unknown}");
     CHECK(chlog::make_timestamp(e.ts).ends_with(".999"));
+    // A date-only query for another second must invalidate the cached digits,
+    // even when the next full timestamp has the same millisecond fraction.
+    const auto later = e.ts + 2s;
+    const auto later_date = chlog::date_string(later);
+    CHECK(chlog::make_timestamp(later) == later_date + " " + chlog::time_string(later) + ".999");
+    CHECK(chlog::make_timestamp(later - 1ms).ends_with(".998"));
+    CHECK(chlog::make_timestamp(e.ts) == calendar);
     CHECK(chlog::make_timestamp((std::chrono::system_clock::time_point::max)()).size() == 23);
     CHECK(chlog::make_timestamp((std::chrono::system_clock::time_point::min)()).size() == 23);
     renderer.set_pattern("{ms}|{time}|{date}|{ts}|{lvl}|{tid}");
@@ -415,6 +492,43 @@ void queue_tests() {
 }
 
 void async_tests() {
+    // Repeatedly join/leave the completion wait while an active worker crosses
+    // the last-record boundary. Concurrent flushers must all be notified, and
+    // returning from a flush covers that caller's previously submitted record.
+    for (bool weighted : {false, true}) {
+        auto cfg = config();
+        cfg.async.enabled = true;
+        cfg.async.queue_capacity = 7;
+        cfg.async.batch_max = 1;
+        cfg.async.drop_when_full = false;
+        cfg.async.weighted_queue = weighted;
+        cfg.async.flush_every = 0ms;
+        chlog::logger logger(cfg);
+        struct progress_sink : chlog::view_sink {
+            std::array<std::atomic<int>, 4> last{};
+            void consume(const chlog::log_event_view& e) override {
+                const auto producer = static_cast<std::size_t>(e.payload[0] - '0');
+                int sequence = 0;
+                std::from_chars(e.payload.data() + 2, e.payload.data() + e.payload.size(), sequence);
+                last[producer].store(sequence, std::memory_order_release);
+            }
+        };
+        auto output = std::make_shared<progress_sink>();
+        logger.add_sink(output);
+        std::atomic<bool> valid{true};
+        std::vector<std::thread> producers;
+        for (int t = 0; t < 4; ++t) producers.emplace_back([&, t] {
+            for (int i = 1; i <= 500; ++i) {
+                logger.log(t % 2 ? chlog::level::warn : chlog::level::info, "{}:{}", t, i);
+                logger.flush();
+                if (output->last[t].load(std::memory_order_acquire) != i) valid = false;
+            }
+        });
+        for (auto& producer : producers) producer.join();
+        logger.shutdown();
+        CHECK(valid && logger.stats().enqueued == 2000 && logger.stats().dequeued == 2000);
+        CHECK(logger.stats().errors == 0 && logger.stats().dropped == 0);
+    }
     for (const auto weighted : {false, true}) {
         auto cfg = config();
         cfg.async.enabled = true;
@@ -557,6 +671,31 @@ void async_tests() {
 }
 
 void parallel_tests() {
+    // Uneven batches cross both ends of a non-power-of-two task ring. Retiring
+    // the preceding batch must unblock an idle barrier even after stop, without
+    // another producer or a separate finish_batch call.
+    {
+        chlog::detail::task_queue tasks(5);
+        std::array<chlog::detail::parallel_job, 7> jobs;
+        std::array<chlog::detail::sink_task, 7> input{}, output{};
+        for (std::size_t i = 0; i < input.size(); ++i) input[i].job = &jobs[i];
+        CHECK(tasks.push_batch(input.data(), 3) == 3);
+        CHECK(tasks.pop_batch(output.data(), 2) == 2);
+        CHECK(output[0].job == &jobs[0] && output[1].job == &jobs[1]);
+        CHECK(tasks.push_batch(input.data() + 3, 4) == 4);
+        CHECK(tasks.pop_batch(output.data(), 4, 2) == 4);
+        for (std::size_t i = 0; i < 4; ++i) CHECK(output[i].job == &jobs[i + 2]);
+        CHECK(tasks.pending() == 1 && tasks.outstanding() == 5);
+        auto idle = std::async(std::launch::async, [&] { tasks.wait_idle(); });
+        CHECK(idle.wait_for(20ms) == std::future_status::timeout);
+        tasks.stop();
+        CHECK(tasks.pop_batch(output.data(), 4, 4) == 1);
+        CHECK(output[0].job == &jobs[6]);
+        CHECK(idle.wait_for(20ms) == std::future_status::timeout);
+        CHECK(tasks.pop_batch(output.data(), 4, 1) == 0);
+        CHECK(idle.wait_for(5s) == std::future_status::ready);
+        CHECK(tasks.outstanding() == 0);
+    }
     auto cfg = config();
     cfg.parallel_sinks = true;
     cfg.sink_pool_size = 2;
@@ -667,22 +806,68 @@ void file_tests() {
         ("chlog-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(dir);
     struct cleanup { std::filesystem::path dir; ~cleanup() { std::error_code ec; std::filesystem::remove_all(dir, ec); } } clean{dir};
-    {
+    for (std::size_t capacity : {1u, 3u, 4096u, 65536u, 131072u}) {
         std::string expected;
-        const auto path = dir / "buffer-boundaries.log";
+        const auto path = dir / ("buffer-boundaries-" + std::to_string(capacity) + ".log");
         {
-            chlog::detail::file_writer output;
+            chlog::detail::file_writer output(capacity);
             output.open(path);
+            // A small pending block followed by a write of the entire target
+            // capacity must not copy the remainder into the old small buffer.
+            output.write("p", 1); expected += 'p';
+            const std::string large(capacity, 'q');
+            output.write(large.data(), large.size()); expected += large;
             for (auto count : {0u, 1u, 4094u, 1u, 1u, 4096u, 4097u, 0u, 131072u, 3u}) {
                 std::string bytes(count, '\0');
                 for (std::size_t i = 0; i < bytes.size(); ++i) bytes[i] = static_cast<char>(i % 251);
                 output.write(bytes.data(), bytes.size());
                 expected += bytes;
             }
+            output.flush();
+            CHECK(read_file(path) == expected);
+            output.close(); output.open(path);
+            output.write_line("reopened"); expected += "reopened\n";
             // Destruction must drain the last partial block.
         }
         CHECK(read_file(path) == expected);
     }
+    // A trailing payload can be written separately from the rendered prefix.
+    // Compare complete files with the ordinary renderer across buffer drains,
+    // exact rotation boundaries, pattern changes and embedded NULs.
+    for (bool thread_safe : {false, true}) {
+        const auto path = dir / (thread_safe ? "prefix-mt.log" : "prefix-st.log");
+        constexpr std::size_t limit = 29;
+        chlog::rotating_file_sink output(path, limit, 1, 13);
+        output.set_thread_safe(thread_safe);
+        recording_sink reference;
+        chlog::log_event event;
+        event.name = "test"; event.ts = std::chrono::system_clock::time_point{} - 1ms;
+        std::string current, previous;
+        for (auto pattern : {"[{date} {time}.{ms}][{name}] {msg}", "{ts}{msg}", "{msg}:{msg}",
+                             "{msg}:tail", "{name}{msg}", "{msg}", "{json}",
+                             "[{date} {time}.{ms}][{lvl}][{name}] {msg}"}) {
+            output.set_pattern(pattern);
+            reference.set_pattern(pattern);
+            for (auto length : {0u, 4u, 9u, 12u, 24u, 12u, 8192u}) {
+                event.payload.assign(length, 'x');
+                if (length) event.payload[length / 2] = '\0';
+                const auto line = reference.format(event) + '\n';
+                if (!current.empty() && current.size() + line.size() > limit) {
+                    previous = current;
+                    current.clear();
+                }
+                current += line;
+                output.log(event);
+                output.flush();
+                CHECK(read_file(path) == current);
+                if (!previous.empty()) CHECK(read_file(path.string() + ".1") == previous);
+            }
+        }
+    }
+    expect_throw([] { chlog::detail::file_writer writer(0); });
+    expect_throw([&] { chlog::rotating_file_sink output(dir / "zero.log", 100, 1, 0); });
+    expect_throw([&] { chlog::daily_file_sink output(dir / "zero-daily", 0); });
+    expect_throw([&] { chlog::json_sink output(dir / "zero-json.log", 0); });
     {
         auto verify_legacy = [&](auto output) {
             CHECK(!output->uses_views());
@@ -1067,6 +1252,124 @@ std::string reference_format_value(std::string_view fmt, Args... args) {
 }
 
 void fastformat_tests() {
+    // The literal scanner may load overlapping words at the end. Braces just
+    // outside a view must be ignored; either brace at any position inside
+    // the view must still send the record through formatting.
+    for (std::size_t size = 0; size <= 33; ++size) {
+        std::string bytes(size + 2, 'x');
+        bytes.front() = '{';
+        bytes.back() = '}';
+        const auto view = std::string_view(bytes).substr(1, size);
+        CHECK(chlog::detail::has_no_braces(view));
+        for (std::size_t pos = 0; pos < size; ++pos) {
+            for (char brace : {'{', '}'}) {
+                bytes[pos + 1] = brace;
+                CHECK(!chlog::detail::has_no_braces(view));
+            }
+            bytes[pos + 1] = 'x';
+        }
+    }
+    // Compare every accepted padding shape with the actual backend, including
+    // odd centered widths, literal prefixes/suffixes and the stack/heap boundary.
+    for (auto size : {0u, 1u, 7u, 31u, 511u, 512u, 1024u, 2047u, 2048u, 2049u, 9000u}) {
+        const std::string value(size, 'x');
+        for (auto spec : {":1", ":9", ":<20", ":>513", ":^1029", ":*^1028", ":->1028", ":_<1028"}) {
+            const auto text = "prefix{" + std::string(spec) + "}suffix";
+            std::string output = "kept:";
+            CHECK(chlog::detail::format_padded_string(output, text, value));
+            CHECK(output == "kept:" + reference_format_value(text, value));
+            chlog::detail::text_buffer buffer;
+            CHECK(chlog::detail::format_padded_string(buffer, text, value));
+            CHECK(buffer.view() == reference_format_value(text, value));
+        }
+    }
+    // Exercise both ends of the accepted UTF-8 range, odd center padding,
+    // and suffixes that can change grapheme width or invalidate the sequence.
+    for (auto value : {"\xe4\xb8\x80", "\xe9\xbf\xbf", "\xe4\xb8\xad\xe6\x96\x87",
+                       "\xe4\xb7\xbf", "\xea\x80\x80", "\xe4\xb8\xad\xcc\x81",
+                       "\xe4\xb8\xad\xef\xb8\x8f", "\xe4\xb8\xad-a", "\xe4\xb8",
+                       "\xe4\xff\x80", "\xe4\xb8\xff", "\xf0\x9f\x98\x80"}) {
+        for (auto spec : {"{:1}", "{:>2}", "{:*^7}", "left{:_<16}right"}) {
+            std::string out = "prefix";
+            if (chlog::detail::format_padded_string(out, spec, value))
+                CHECK(out == "prefix" + reference_format_value(spec, value));
+            else CHECK(out == "prefix");
+        }
+    }
+    if constexpr (chlog::detail::unicode_padding) {
+        for (auto value : {"\xe4\xb8\x80", "\xe9\xbf\xbf", "\xe4\xb8\xad\xe6\x96\x87"}) {
+            std::string out;
+            CHECK(chlog::detail::format_padded_string(out, "{:*^7}", value));
+            CHECK(out == reference_format_value("{:*^7}", value));
+        }
+    }
+    for (unsigned byte = 0; byte < 256; ++byte) for (std::size_t offset = 0; offset < 16; ++offset) {
+        std::string value(32, 'x'); value[offset] = static_cast<char>(byte);
+        std::string output = "kept";
+        const bool accepted = chlog::detail::format_padded_string(output, "{:>40}", value);
+        CHECK(accepted == (byte >= 32 && byte <= 126));
+        if (accepted) CHECK(output == "kept" + reference_format_value("{:>40}", value));
+        else CHECK(output == "kept");
+    }
+    for (auto text : {"{}", "{:}", "{:0}", "{:01}", "{:>}", "{:>65536}", "{:>99999999999999999999999}",
+                      "{{{:>9}}}", "{0:>9}", "{:>9s}", "{:>.3}", "{:>{}}", "{:>9}{}", "{:>9}bad}", "{:x<9"}) {
+        std::string output = "kept";
+        CHECK(!chlog::detail::format_padded_string(output, text, "text"));
+        CHECK(output == "kept");
+    }
+    for (int mode = 0; mode < 4; ++mode) {
+        auto cfg = config(); cfg.async.enabled = mode == 2; cfg.parallel_sinks = mode == 3;
+        cfg.async.drop_when_full = false; cfg.sink_pool_size = 2;
+        chlog::logger logger(cfg);
+        auto output = std::make_shared<recording_view_sink>();
+        logger.add_sink(output);
+        if (mode == 1) logger.add_sink(std::make_shared<counter_sink>()); // owning dispatch
+        std::vector<std::string> expected;
+        for (std::string value : {std::string(), std::string(1024, 'x'), std::string("\xE4\xB8\xAD\xE6\x96\x87"),
+                                  std::string("caf\xC3\xA9"), std::string("a\0b", 3), std::string(9000, 'x')}) {
+            expected.push_back(reference_format_value("prefix {} suffix", value));
+            logger.info("prefix {} suffix", value);
+            expected.push_back(reference_format_value("prefix {} suffix", value));
+            logger.info(std::string_view("prefix {} suffix"), std::string_view(value));
+            expected.push_back(reference_format_value("[{:*^1031}]", value));
+            logger.info("[{:*^1031}]", value);
+            expected.push_back(reference_format_value("[{:>1030}]", value));
+            logger.info(std::string_view("[{:>1030}]"), std::move(value));
+        }
+        expected.push_back("prefix  suffix");
+        logger.info("prefix {} suffix", std::string_view{});
+        expected.push_back(reference_format_value("[{:>65535}]", std::string_view{}));
+        logger.info("[{:>65535}]", std::string_view{});
+        logger.shutdown();
+        CHECK(logger.stats().errors == 0 && output->events.size() == expected.size());
+        for (const auto& event : output->events) CHECK(event.payload == expected.at(event.seq));
+    }
+    {
+        // Exercise the public single-string routing, including malformed and
+        // escaped braces. Backend exceptions must produce one fallback record
+        // and exactly one error, without consuming a second sequence number.
+        chlog::logger logger(config());
+        auto output = std::make_shared<recording_view_sink>();
+        logger.add_sink(output);
+        std::vector<std::string> expected;
+        std::size_t errors = 0;
+        const std::string value("x\0y", 3);
+        for (std::size_t length = 0; length <= 6; ++length) {
+            std::size_t combinations = 1;
+            for (std::size_t i = 0; i < length; ++i) combinations *= 3;
+            for (std::size_t bits = 0; bits < combinations; ++bits) {
+                std::string text(length, 'a');
+                auto digits = bits;
+                for (auto& c : text) { c = "a{}"[digits % 3]; digits /= 3; }
+                try { expected.push_back(reference_format_value(text, value)); }
+                catch (...) { expected.push_back(text); ++errors; }
+                logger.info(std::string_view(text), value);
+            }
+        }
+        logger.shutdown();
+        CHECK(logger.stats().errors == errors && output->events.size() == expected.size());
+        for (const auto& event : output->events) CHECK(event.payload == expected.at(event.seq));
+    }
     // Types and shapes the fast path accepts.
     static_assert(chlog::detail::bare_field_arguments<int, unsigned, long long>);
     static_assert(chlog::detail::bare_field_arguments<bool, char>);
@@ -1122,6 +1425,26 @@ void fastformat_tests() {
     compare("  {}  {}  ", 'x', true);
     compare("[{}|{}]", std::string_view("s"), std::string("t"));
     compare(std::string_view("a\0{}b\0", 6), 7);
+    // The stack path accepts formats up to 32 bytes. Place the integer at
+    // either end and in the middle, including NULs and the fallback boundary.
+    {
+        chlog::logger logger(config());
+        auto output = std::make_shared<recording_view_sink>();
+        logger.add_sink(output);
+        std::vector<std::string> expected;
+        for (std::size_t length : {31u, 32u, 33u}) {
+            for (std::size_t prefix : {std::size_t{0}, length / 2, length - 2}) {
+                auto pattern = std::string(prefix, '\0') + "{}" + std::string(length - prefix - 2, 'z');
+                const auto value = (std::numeric_limits<long long>::min)();
+                compare(pattern, value);
+                expected.push_back(reference_format_value(pattern, value));
+                logger.info(std::string_view(pattern), value);
+            }
+        }
+        logger.shutdown();
+        CHECK(logger.stats().errors == 0 && output->events.size() == expected.size());
+        for (const auto& event : output->events) CHECK(event.payload == expected.at(event.seq));
+    }
     // Exhaust short brace layouts against the backend. The specialized
     // one-field planner must decline without touching output on every mismatch.
     for (std::size_t length = 0; length <= 6; ++length) {
@@ -1317,13 +1640,13 @@ void reuse_tests() {
     const auto filled = [](std::size_t size, char fill) { return std::string(size, fill); };
 
     // Sink-side rendering: every consume() call renders through its own buffer.
-    // The sizes cross the inline boundary (512) and the retention limit (8192).
+    // The sizes cross the inline boundary (2048) and the retention limit (8192).
     {
         auto cfg = config();
         chlog::logger logger(cfg);
         auto output = std::make_shared<recording_sink>();
         logger.add_sink(output);
-        const std::size_t sizes[] = {700, 700, 700, 1500, 3000, 700, 400, 8000, 8300, 700, 900, 900};
+        const std::size_t sizes[] = {700, 2047, 2048, 2049, 3000, 700, 400, 8000, 8300, 700, 900, 900};
         for (std::size_t i = 0; i < std::size(sizes); ++i)
             logger.info("{}", std::to_string(i) + filled(sizes[i], 'a' + static_cast<char>(i % 26)));
         logger.shutdown();
@@ -1412,12 +1735,12 @@ void reuse_tests() {
         std::thread worker([&logger] {
             static thread_local late_logger late{&logger};
             (void)late;
-            logger.info("warm {}", std::string(2000, 'w')); // list appears after `late`
+            logger.info("warm {}", std::string(4000, 'w')); // list appears after `late`
         });
         worker.join();
         logger.shutdown();
         std::set<std::string> got(output->lines.begin(), output->lines.end());
-        const std::set<std::string> want{"warm " + std::string(2000, 'w'),
+        const std::set<std::string> want{"warm " + std::string(4000, 'w'),
                                          "late " + std::string(2000, 'l'),
                                          "late " + std::string(3000, 'm')};
         CHECK(got == want);
@@ -1454,7 +1777,7 @@ void reuse_tests() {
 void hotpath_tests() {
     // More live IDs than the bounded cache holds: verify hits, eviction, the
     // default ID, and independent caches on several rendering threads.
-    std::array<std::thread::id, 40> ids;
+    std::array<std::thread::id, 96> ids;
     std::binary_semaphore release{0};
     std::vector<std::thread> owners;
     for (std::size_t i = 0; i < ids.size(); ++i) owners.emplace_back([&] {

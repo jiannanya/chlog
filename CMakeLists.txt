@@ -5,6 +5,7 @@ project(chlog VERSION 1.0.0 LANGUAGES CXX)
 option(CHLOG_BUILD_EXAMPLES "Build chlog examples" ON)
 option(CHLOG_BUILD_BENCHMARKS "Build chlog benchmarks" ON)
 option(CHLOG_USE_FMT "Use fmt instead of std::format" OFF)
+option(CHLOG_DISABLE_SIMD "Use portable byte scanning instead of architecture intrinsics" OFF)
 include(CTest)
 option(CHLOG_BUILD_TESTS "Build chlog regression tests" ${BUILD_TESTING})
 
@@ -20,6 +21,9 @@ target_include_directories(chlog
 )
 
 target_compile_features(chlog INTERFACE cxx_std_20)
+if (CHLOG_DISABLE_SIMD)
+  target_compile_definitions(chlog INTERFACE CHLOG_DISABLE_SIMD=1)
+endif()
 find_package(Threads REQUIRED)
 target_link_libraries(chlog INTERFACE Threads::Threads)
 if (CHLOG_USE_FMT)

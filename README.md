@@ -74,12 +74,20 @@ view counter sink and `parallel_sinks = false`, a synchronous instance retains
 These figures describe this benchmark configuration.
 Build, sanitizer and package checks are recorded in [validation results](docs/logbench_validation.md).
 
-The [latest optimization report](docs/optimization_round8.md) covers short messages,
-async submission, weighted queues and backpressure, using three revisions and both
-formatting backends. It includes raw samples, remaining regressions, and reproduction
-steps. The [previous report](docs/optimization_round7.md) covers long formatting,
-thread ID caching, JSON escaping and daily-file output. Local validation is on macOS;
-the CI matrix also targets Windows and Linux.
+The [round 13 measurements](docs/optimization_round13.md) compare file output,
+thread ID lookup, numeric formatting, JSON escaping and async queues against rounds 11 and 12.
+The [round 12 measurements](docs/optimization_round12.md) cover basic Han padding,
+short fields, timestamp rendering and file throughput.
+The [regression follow-up](docs/optimization_round11.md) isolates small regressions
+and verifies the single-string routing fix against both formatting backends.
+The [round 10 optimization report](docs/optimization_round10.md) covers string padding,
+default patterns, JSON scanning and adaptive file buffering. It
+compares both formatting backends against round 9 and records the experiments used
+to decide where further tuning has diminishing returns. The
+[round 9 report](docs/optimization_round9.md) covers parallel sink batching, a bounded
+64-entry thread ID cache, and consecutive JSON escapes; the
+[round 8 report](docs/optimization_round8.md) covers short messages and async submission.
+Local validation is on macOS; the CI matrix also targets Windows and Linux.
 
 ## Quick Start
 
@@ -227,8 +235,8 @@ Recommendation:
   format string. Allocation failure is not guaranteed to be recoverable.
 
 Built-in sink level changes and pattern rendering are safe alongside logging.
-`set_pattern()` publishes a complete pattern per sink; `{msg}` and `{json}` have
-dedicated paths, while other patterns use immutable compiled snapshots. Queued records use
+`set_pattern()` publishes a complete pattern per sink; `{msg}`, `{json}` and the two
+built-in default patterns have dedicated paths; other patterns use immutable compiled snapshots. Queued records use
 the pattern current when rendered. Call `flush()` first when a clean pattern boundary
 is needed. Configure `set_thread_safe()` before sharing a sink with logging threads.
 Custom sinks reading the protected `pattern_` directly must synchronize those reads;
@@ -242,8 +250,15 @@ No-argument messages without braces bypass the formatting backend; escaped brace
 and runtime format errors keep their usual formatting behavior.
 
 File sinks open in binary mode for exact byte accounting and throw on open failures.
-They allocate a 4 KiB write buffer on first buffered write, with CRT data buffering
-disabled. Flushing and closing drain the pending bytes; rotation reuses the buffer.
+They initially allocate up to 4 KiB on first buffered write and grow to 64 KiB when
+needed, with CRT data buffering disabled. An initial larger write can allocate the
+configured capacity directly; writes at least that large can bypass the buffer.
+The last optional constructor argument of `rotating_file_sink`, `daily_file_sink`
+and `json_sink` sets this capacity in bytes (positive values only). Pass `4096` to
+retain the earlier memory limit. Larger buffers reduce file calls but retain more
+pending data and use more memory per active sink. Flushing and closing drain the
+pending bytes; rotation reuses the buffer. Call `flush()` when readers need pending
+records to become visible; flushing does not promise durable disk synchronization.
 Rotating files keep whole records, rotate before overflow, and retain up to `max_files`
 backups. A record larger than `max_bytes` occupies a file by itself; `max_bytes = 0`
 is rejected. Write/rotation failures are counted in logger errors. On platforms whose
@@ -453,11 +468,18 @@ python ./tools/logbench_output.py --build-dir build-ninja-clang --out docs/logbe
 Direct instances of the built-in sinks consume borrowed records when RTTI is
 available. Subclasses keep their owning `log()` callback, and builds without RTTI
 use the owning path. Construct sinks fully before registering them with a logger.
-Formatted sink output uses a local 512-byte buffer. Longer records take heap storage
+Formatted sink output uses a local 2 KiB buffer. Longer records take heap storage
 that is retained per thread (up to two blocks of 8 KiB) and reused by that thread's
 next long record, so a run of long records stops allocating after the first one.
 Nothing is shared between threads, larger blocks are released immediately, and the
 per-thread storage is freed when the thread ends.
+Static padding of a single printable ASCII `std::string` or `std::string_view`
+uses a restricted fast path. Unicode-enabled libc++ and fmt 12+ can also pad
+strings composed entirely of basic Han ideographs (U+4E00–U+9FFF) directly.
+Other Unicode text, precision, and dynamic widths use the selected formatter. JSON scanning uses NEON on supported AArch64
+builds and portable word scanning elsewhere. Define `CHLOG_DISABLE_SIMD=1` before
+including the header, or enable the CMake option of that name, to force the portable
+path. Use consistent compile definitions in every translation unit.
 Custom sinks can append rendered output to a caller-owned string with
 `render_to(event, output)`; both `log_event` and `log_event_view` are supported.
 Use separate storage for the event fields and the output buffer.

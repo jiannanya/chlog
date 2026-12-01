@@ -1,0 +1,490 @@
+--- a/include/chlog/chlog.hpp
++++ b/include/chlog/chlog.hpp
+@@ -203,24 +203,9 @@
+ // for the short format strings used in logging that setup costs more than
+ // reading the text outright.
+ inline bool has_no_braces(std::string_view text) noexcept {
+-    if (text.size() < 8) {
+-        for (const char c : text)
+-            if (c == '{' || c == '}') return false;
+-        return true;
+-    }
+-    const auto clear = [](const char* p) {
+-        std::uint64_t word;
+-        std::memcpy(&word, p, sizeof(word));
+-        const auto open = word ^ (0x0101010101010101ULL * static_cast<unsigned char>('{'));
+-        const auto close = word ^ (0x0101010101010101ULL * static_cast<unsigned char>('}'));
+-        const auto matches = ((open - 0x0101010101010101ULL) & ~open) |
+-                             ((close - 0x0101010101010101ULL) & ~close);
+-        return (matches & 0x8080808080808080ULL) == 0;
+-    };
+-    const auto last = text.size() - 8;
+-    for (std::size_t pos = 0; pos < last; pos += 8)
+-        if (!clear(text.data() + pos)) return false;
+-    return clear(text.data() + last);
++    for (const char c : text)
++        if (c == '{' || c == '}') return false;
++    return true;
+ }
+ 
+ // Returns the number of replacement fields, or -1 when the text uses anything
+@@ -376,7 +361,9 @@
+     return true;
+ }
+ 
+-// Validate printable ASCII in whole words before rendering a padded field.
++// Static width/alignment of one printable ASCII string has no Unicode width,
++// precision, locale or custom formatter work. Decline the complete call before
++// writing if anything falls outside this small grammar.
+ inline bool printable_ascii(std::string_view value) noexcept {
+     std::size_t i = 0;
+     std::uint64_t invalid = 0;
+@@ -416,42 +403,16 @@
+     char fill = ' ';
+ };
+ 
+-// Restrict the shortcut to backends whose narrow formatter uses UTF-8 widths.
+-#if (defined(CHLOG_USE_FMT) && defined(FMT_UNICODE) && FMT_UNICODE && FMT_VERSION >= 120000) || \
+-    (!defined(CHLOG_USE_FMT) && defined(_LIBCPP_HAS_UNICODE) && _LIBCPP_HAS_UNICODE)
+-inline constexpr bool unicode_padding = true;
+-#else
+-inline constexpr bool unicode_padding = false;
+-#endif
+-
+-// Reject other Unicode shapes before parsing a width or entering the emitter.
+-inline bool padding_candidate(std::string_view value) noexcept {
+-    if (value.empty()) return true;
+-    const auto first = static_cast<unsigned char>(value.front());
+-    if (first < 128) return true;
+-    return unicode_padding && first >= 0xe4 && first <= 0xe9 && value.size() % 3 == 0 &&
+-           (static_cast<unsigned char>(value.back()) & 0xc0) == 0x80;
+-}
+-
+-// Basic Han ideographs each occupy two columns and break between characters.
+-// Validate every byte so combining marks and malformed input reach the backend.
+-inline bool basic_han_width(std::string_view value, std::size_t& columns) noexcept {
+-    if (value.size() % 3 != 0) return false;
+-    for (std::size_t i = 0; i < value.size(); i += 3) {
+-        const auto a = static_cast<unsigned char>(value[i]);
+-        const auto b = static_cast<unsigned char>(value[i + 1]);
+-        const auto c = static_cast<unsigned char>(value[i + 2]);
+-        // U+4E00..U+9FFF, encoded as E4 B8 80 through E9 BF BF.
+-        if (a < 0xe4 || a > 0xe9 || b < 0x80 || b > 0xbf ||
+-            (a == 0xe4 && b < 0xb8) || c < 0x80 || c > 0xbf) return false;
+-    }
+-    columns = value.size() / 3 * 2;
+-    return true;
+-}
+-
+-inline bool plan_padded_field(std::string_view text, std::string_view value, std::size_t begin,
+-                              padded_string_plan& plan) noexcept {
+-    if (text.size() - begin < 4 || text[begin + 1] != ':') return false;
++template <bool CheckLeadingByte = true>
++inline bool plan_padded_string(std::string_view text, std::string_view value, padded_string_plan& plan) noexcept {
++    // Common non-ASCII strings should reach the Unicode-aware backend before
++    // paying even for the restricted format parser. Callers that already did
++    // this check can skip it; printable_ascii still validates the entire value.
++    if constexpr (CheckLeadingByte)
++        if (!value.empty() && static_cast<unsigned char>(value.front()) >= 128) return false;
++    const auto begin = text.find('{');
++    if (begin == std::string_view::npos || text.size() - begin < 4 || text[begin + 1] != ':' ||
++        !has_no_braces(text.substr(0, begin))) return false;
+     auto pos = begin + 2;
+     const auto aligned = [](char c) { return c == '<' || c == '>' || c == '^'; };
+     char alignment = '<', fill = ' ';
+@@ -467,13 +428,9 @@
+         width = width * 10 + static_cast<unsigned>(text[pos++] - '0');
+         if (width > 65535) return false;
+     }
+-    if (pos == text.size() || text[pos] != '}' || !has_no_braces(text.substr(pos + 1))) return false;
+-    auto columns = value.size();
+-    if (!value.empty() && static_cast<unsigned char>(value.front()) >= 128) {
+-        if constexpr (!unicode_padding) return false;
+-        if (value.size() > width * 3 || !basic_han_width(value, columns)) return false;
+-    } else if (!printable_ascii(value)) return false;
+-    const auto padding = width > columns ? width - columns : 0;
++    if (pos == text.size() || text[pos] != '}' || !has_no_braces(text.substr(pos + 1)) ||
++        !printable_ascii(value)) return false;
++    const auto padding = width > value.size() ? width - value.size() : 0;
+     const auto left = alignment == '>' ? padding : alignment == '^' ? padding / 2 : 0;
+     plan = {begin, pos + 1, static_cast<padded_string_plan::padding_size>(left), static_cast<padded_string_plan::padding_size>(padding - left), fill};
+     return true;
+@@ -492,9 +449,7 @@
+ template <class Output>
+ inline bool format_padded_string(Output& out, std::string_view text, std::string_view value) {
+     padded_string_plan plan;
+-    if (!padding_candidate(value)) return false;
+-    const auto begin = text.find_first_of("{}");
+-    if (begin == text.npos || text[begin] != '{' || !plan_padded_field(text, value, begin, plan)) return false;
++    if (!plan_padded_string(text, value, plan)) return false;
+     emit_padded_string(out, text, value, plan);
+     return true;
+ }
+@@ -730,20 +685,11 @@
+ // a dynamically linked target the call plus its lazy-binding stub costs more than
+ // the handful of bytes it moves. Longer runs are still handed to memcpy.
+ inline void copy_bytes(char* destination, const char* source, std::size_t count) noexcept {
+-    // For short variable-length runs, copy the first and last word. The
+-    // stores may overlap each other, and both loads stay inside the source.
+-    if (count > 16) std::memcpy(destination, source, count);
+-    else if (count >= 8) {
+-        std::memcpy(destination, source, 8);
+-        std::memcpy(destination + count - 8, source + count - 8, 8);
+-    } else if (count >= 4) {
+-        std::memcpy(destination, source, 4);
+-        std::memcpy(destination + count - 4, source + count - 4, 4);
+-    } else if (count) {
+-        destination[0] = source[0];
+-        destination[count / 2] = source[count / 2];
+-        destination[count - 1] = source[count - 1];
++    if (count <= 16) {
++        for (std::size_t i = 0; i < count; ++i) destination[i] = source[i];
++        return;
+     }
++    std::memcpy(destination, source, count);
+ }
+ 
+ // Storage blocks for records that outgrow the inline capacity of text_buffer.
+@@ -942,29 +888,6 @@
+     char* data_ = inline_;
+     std::size_t size_ = 0, capacity_ = sizeof(inline_);
+ };
+-
+-// A view sink renders into one contiguous span. Check the complete size before
+-// reserving so an oversized field fails before any bytes are committed.
+-inline void emit_padded_string(text_buffer& out, std::string_view text, std::string_view value,
+-                               const padded_string_plan& plan) {
+-    const auto suffix = text.size() - plan.suffix;
+-    const auto literals = plan.prefix + suffix;
+-    const std::size_t padding = plan.left + plan.right;
+-    constexpr auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+-    if (value.size() > limit - padding || literals > limit - padding - value.size())
+-        throw std::length_error("chlog: rendered record too large");
+-    const auto size = literals + padding + value.size();
+-    auto* dest = out.reserve_tail(size);
+-    copy_bytes(dest, text.data(), plan.prefix);
+-    dest += plan.prefix;
+-    if (plan.left) std::memset(dest, plan.fill, plan.left);
+-    dest += plan.left;
+-    copy_bytes(dest, value.data(), value.size());
+-    dest += value.size();
+-    if (plan.right) std::memset(dest, plan.fill, plan.right);
+-    copy_bytes(dest + plan.right, text.data() + plan.suffix, suffix);
+-    out.commit_tail(size);
+-}
+ 
+ // The rendering helpers below are declared with the fast-formatting group much
+ // earlier in this namespace, but this overload can only be written once
+@@ -1136,8 +1059,7 @@
+ struct time_parts {
+     std::chrono::sys_seconds second{};
+     bool valid = false;
+-    int fraction = -1;
+-    std::array<char, 24> timestamp{};
++    std::array<char, 20> timestamp{};
+ };
+ 
+ // Wall-clock sample used for record timestamps.
+@@ -1160,52 +1082,29 @@
+ #endif
+ }
+ 
+-inline time_parts& cached_time(std::chrono::system_clock::time_point tp) {
++inline const time_parts& cached_time(std::chrono::system_clock::time_point tp) {
+     thread_local time_parts cache;
+     const auto second = std::chrono::floor<std::chrono::seconds>(tp);
+     if (!cache.valid || cache.second != second) {
+         const auto tm = localtime_safe(static_cast<std::time_t>(second.time_since_epoch().count()));
+         if (tm.tm_year < -1900 || tm.tm_year > 8099 ||
+-            std::strftime(cache.timestamp.data(), 20, "%Y-%m-%d %H:%M:%S", &tm) == 0) {
++            std::strftime(cache.timestamp.data(), cache.timestamp.size(), "%Y-%m-%d %H:%M:%S", &tm) == 0) {
+             constexpr char unavailable[] = "0000-00-00 00:00:00";
+             std::copy(std::begin(unavailable), std::end(unavailable), cache.timestamp.begin());
+         }
+-        cache.fraction = -1; // strftime replaced the decimal point with NUL.
+         cache.second = second;
+         cache.valid = true;
+     }
+     return cache;
+ }
+ 
+-inline int millisecond_part(std::chrono::system_clock::time_point tp) noexcept {
+-    const auto ms = std::chrono::floor<std::chrono::milliseconds>(tp.time_since_epoch()).count() % 1000;
+-    return static_cast<int>(ms < 0 ? ms + 1000 : ms);
+-}
+-
+-inline void write_milliseconds(char* digits, int ms) noexcept {
+-    digits[0] = static_cast<char>('0' + ms / 100);
+-    digits[1] = static_cast<char>('0' + ms / 10 % 10);
+-    digits[2] = static_cast<char>('0' + ms % 10);
+-}
+-
+ template <class Output>
+ inline void append_milliseconds(Output& out, std::chrono::system_clock::time_point tp) {
+-    char digits[3];
+-    write_milliseconds(digits, millisecond_part(tp));
+-    out.append(digits, sizeof(digits));
+-}
+-
+-// A full timestamp can be appended in one span. The calendar and fraction
+-// belong to the same thread-local entry, including across out-of-order events.
+-inline const char* cached_timestamp(std::chrono::system_clock::time_point tp) {
+-    auto& cache = cached_time(tp);
+-    const auto ms = millisecond_part(tp);
+-    if (cache.fraction != ms) {
+-        cache.timestamp[19] = '.';
+-        write_milliseconds(cache.timestamp.data() + 20, ms);
+-        cache.fraction = ms;
+-    }
+-    return cache.timestamp.data();
++    auto ms = std::chrono::floor<std::chrono::milliseconds>(tp.time_since_epoch()).count() % 1000;
++    if (ms < 0) ms += 1000;
++    out.push_back(static_cast<char>('0' + ms / 100));
++    out.push_back(static_cast<char>('0' + ms / 10 % 10));
++    out.push_back(static_cast<char>('0' + ms % 10));
+ }
+ 
+ template <class Output, class T>
+@@ -1228,30 +1127,24 @@
+ }
+ inline std::size_t scan_json_plain(std::string_view s, std::size_t pos) noexcept {
+ #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)
+-    // Narrow the 16 byte flags to one nibble per byte. On little-endian
+-    // targets the first set bit then locates the exact escape.
+-    const auto first_escape = [](const char* ptr) {
+-        const auto bytes = vld1q_u8(reinterpret_cast<const unsigned char*>(ptr));
+-        const auto flags = vorrq_u8(vcltq_u8(bytes, vdupq_n_u8(32)),
+-            vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('"')), vceqq_u8(bytes, vdupq_n_u8('\\'))));
+-        if constexpr (std::endian::native == std::endian::little) {
+-            const auto mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(flags), 4)), 0);
+-            return static_cast<unsigned>(std::countr_zero(mask)) / 4;
+-        } else {
+-            const auto halves = vreinterpretq_u64_u8(flags);
+-            return vgetq_lane_u64(halves, 0) ? 0u : vgetq_lane_u64(halves, 1) ? 8u : 16u;
+-        }
+-    };
+     while (s.size() - pos >= 64) {
+-        for (unsigned i = 0; i < 64; i += 16) {
+-            const auto index = first_escape(s.data() + pos + i);
+-            if (index != 16) return pos + i + index;
++        for (std::size_t i = 0; i < 64; i += 16) {
++            const auto bytes = vld1q_u8(reinterpret_cast<const unsigned char*>(s.data() + pos + i));
++            const auto special = vorrq_u8(vcltq_u8(bytes, vdupq_n_u8(32)),
++                vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('"')), vceqq_u8(bytes, vdupq_n_u8('\\'))));
++            const auto halves = vreinterpretq_u64_u8(special);
++            if (vgetq_lane_u64(halves, 0)) return pos + i;
++            if (vgetq_lane_u64(halves, 1)) return pos + i + 8;
+         }
+         pos += 64;
+     }
+     while (s.size() - pos >= 16) {
+-        const auto index = first_escape(s.data() + pos);
+-        if (index != 16) return pos + index;
++        const auto bytes = vld1q_u8(reinterpret_cast<const unsigned char*>(s.data() + pos));
++        const auto special = vorrq_u8(vcltq_u8(bytes, vdupq_n_u8(32)),
++            vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('"')), vceqq_u8(bytes, vdupq_n_u8('\\'))));
++        const auto halves = vreinterpretq_u64_u8(special);
++        if (vgetq_lane_u64(halves, 0)) return pos;
++        if (vgetq_lane_u64(halves, 1)) return pos + 8;
+         pos += 16;
+     }
+ #else
+@@ -1315,7 +1208,12 @@
+ } // namespace detail
+ 
+ inline std::string make_timestamp(std::chrono::system_clock::time_point tp) {
+-    return {detail::cached_timestamp(tp), 23};
++    std::string out;
++    out.reserve(23);
++    out.append(detail::cached_time(tp).timestamp.data(), 19);
++    out.push_back('.');
++    detail::append_milliseconds(out, tp);
++    return out;
+ }
+ 
+ inline std::string date_string(std::chrono::system_clock::time_point tp) {
+@@ -1382,7 +1280,9 @@
+                     std::char_traits<char>::length(e.loc.file_name()) +
+                     std::char_traits<char>::length(e.loc.function_name()));
+     out += "{\"ts\":\"";
+-    out.append(cached_timestamp(e.ts), 23);
++    out.append(cached_time(e.ts).timestamp.data(), 19);
++    out.push_back('.');
++    append_milliseconds(out, e.ts);
+     out += "\",\"lvl\":\"";
+     out += level_name(e.lvl);
+     out += "\",\"tid\":\"";
+@@ -1415,7 +1315,9 @@
+     if constexpr (std::is_same_v<Output, std::string>)
+         out.reserve(out.size() + e.payload.size() + e.name.size() + 80);
+     out.push_back('[');
+-    out.append(cached_timestamp(e.ts), 23);
++    out.append(cached_time(e.ts).timestamp.data(), 19);
++    out.push_back('.');
++    append_milliseconds(out, e.ts);
+     out += "][";
+     out += level_name(e.lvl);
+     if constexpr (ThreadId) {
+@@ -1434,16 +1336,6 @@
+     std::string pattern_;
+     std::vector<part> parts_;
+     bool needs_calendar_ = false;
+-
+-    // Store a literal on the field before it. Only a leading literal needs
+-    // a part of its own.
+-    void add_literal(std::size_t begin, std::size_t size) {
+-        if (parts_.empty()) parts_.push_back({token::literal, begin, size});
+-        else {
+-            parts_.back().begin = begin;
+-            parts_.back().size = size;
+-        }
+-    }
+ public:
+     explicit compiled_pattern(std::string pattern) : pattern_(std::move(pattern)) {
+         if (pattern_ == "{msg}" || pattern_ == "{json}") return;
+@@ -1455,8 +1347,9 @@
+             if (std::string_view(pattern_).substr(pos).starts_with(calendar)) {
+                 // This common spelling is exactly {ts}. Coalesce it while
+                 // compiling, avoiding five separate parts on every record.
+-                if (pos > literal) add_literal(literal, pos - literal);
++                if (pos > literal) parts_.push_back({token::literal, literal, pos - literal});
+                 parts_.push_back({token::ts, 0, 0});
++                needs_calendar_ = true;
+                 pos += calendar.size() - 1;
+                 literal = pos + 1;
+                 continue;
+@@ -1466,16 +1359,15 @@
+             const auto key = std::string_view(pattern_).substr(pos + 1, end - pos - 1);
+             for (std::size_t i = 1; i < std::size(names); ++i) {
+                 if (key != names[i]) continue;
+-                if (pos > literal) add_literal(literal, pos - literal);
++                if (pos > literal) parts_.push_back({token::literal, literal, pos - literal});
+                 parts_.push_back({static_cast<token>(i), 0, 0});
+-                if (static_cast<token>(i) == token::date || static_cast<token>(i) == token::time)
+-                    needs_calendar_ = true;
++                if (i <= static_cast<std::size_t>(token::time)) needs_calendar_ = true;
+                 pos = end;
+                 literal = end + 1;
+                 break;
+             }
+         }
+-        if (literal < pattern_.size()) add_literal(literal, pattern_.size() - literal);
++        if (literal < pattern_.size()) parts_.push_back({token::literal, literal, pattern_.size() - literal});
+     }
+ 
+     template <class Event, class Output>
+@@ -1487,8 +1379,12 @@
+         const auto* calendar = needs_calendar_ ? cached_time(e.ts).timestamp.data() : nullptr;
+         for (const auto& p : parts_) {
+             switch (p.kind) {
+-                case token::literal: break;
+-                case token::ts: out.append(cached_timestamp(e.ts), 23); break;
++                case token::literal: out.append(pattern_.data() + p.begin, p.size); break;
++                case token::ts:
++                    out.append(calendar, 19);
++                    out.push_back('.');
++                    append_milliseconds(out, e.ts);
++                    break;
+                 case token::date: out.append(calendar, 10); break;
+                 case token::time: out.append(calendar + 11, 8); break;
+                 case token::ms: append_milliseconds(out, e.ts); break;
+@@ -1500,7 +1396,6 @@
+                 case token::line: append_number(out, e.loc.line()); break;
+                 case token::func: out += e.loc.function_name(); break;
+             }
+-            if (p.size) out.append(pattern_.data() + p.begin, p.size);
+         }
+     }
+     template <class Event>
+@@ -1711,20 +1606,11 @@
+     void consume(const Event& e) {
+         if (!accepts(e)) return;
+         if (message_pattern()) write_record(e.payload);
+-        else write_rendered(e);
+-    }
+-
+-    // Keep the rendering buffer off the message-only call path.
+-    template <class Event>
+-#if defined(_MSC_VER)
+-    __declspec(noinline)
+-#elif defined(__GNUC__) || defined(__clang__)
+-    __attribute__((noinline))
+-#endif
+-    void write_rendered(const Event& e) {
+-        detail::text_buffer line;
+-        render_to(e, line);
+-        write_record(line.view());
++        else {
++            detail::text_buffer line;
++            render_to(e, line);
++            write_record(line.view());
++        }
+     }
+ 
+ public:
+@@ -2596,7 +2482,8 @@
+     void log_raw(level lv, std::string_view message,
+                  const std::source_location& loc = std::source_location::current()) {
+         if (!should_log(lv)) return;
+-        submit_message(lv, loc, message);
++        if (inline_dispatch()) { submit_view(lv, loc, message); return; }
++        submit(lv, loc, [&](std::string& out) { out.assign(message); }, message);
+     }
+ 
+     template <class... Args>
+@@ -2837,21 +2724,20 @@
+     void error() noexcept {
+         if (single_threaded_) increment_local(errors_);
+         else errors_.fetch_add(1, std::memory_order_relaxed);
+-    }
+-    void submit_message(level lv, const std::source_location& loc, std::string_view message) {
+-        if (inline_dispatch()) { submit_view(lv, loc, message); return; }
+-        submit(lv, loc, [&](std::string& out) { out.assign(message); }, message);
+     }
+     template <class... Args>
+     void submit_format(level lv, const std::source_location& loc, detail::format_string<Args...> fmt, Args&&... args) {
+-        const auto text = detail::format_view<Args...>(fmt);
+-        if constexpr (sizeof...(Args) == 0) {
+-            if (detail::has_no_braces(text)) { submit_message(lv, loc, text); return; }
+-        }
+         if (inline_dispatch()) {
++            const auto text = detail::format_view<Args...>(fmt);
+             if constexpr (detail::plain_string_argument<Args...>) {
+                 if (text == "{}") { submit_view(lv, loc, std::string_view(args)...); return; }
+             }
++            if constexpr (sizeof...(Args) == 0) {
++                if (detail::has_no_braces(text)) {
++                    submit_view(lv, loc, text);
++                    return;
++                }
++            }
+             if constexpr (detail::plain_string_argument<Args...>) {
+                 if (submit_string(lv, loc, text, std::string_view(args)...)) return;
+             } else if constexpr (detail::bare_field_arguments<Args...>) {
+@@ -2874,13 +2760,13 @@
+     }
+     template <class... Args>
+     void submit_runtime(level lv, const std::source_location& loc, std::string_view fmt, Args&&... args) {
+-        if constexpr (sizeof...(Args) == 0) {
+-            if (detail::has_no_braces(fmt)) { submit_message(lv, loc, fmt); return; }
+-        }
+         if (inline_dispatch()) {
+             if constexpr (detail::plain_string_argument<Args...>) {
+                 if (fmt == "{}") { submit_view(lv, loc, std::string_view(args)...); return; }
+             }
++            if constexpr (sizeof...(Args) == 0) {
++                if (detail::has_no_braces(fmt)) { submit_view(lv, loc, fmt); return; }
++            }
+             if constexpr (detail::plain_string_argument<Args...>) {
+                 if (submit_string(lv, loc, fmt, std::string_view(args)...)) return;
+             } else if constexpr (detail::bare_field_arguments<Args...>) {
+@@ -2916,7 +2802,8 @@
+             plan.suffix = pos + 2;
+             submit_planned_string<false>(lv, loc, text, value, plan);
+         } else {
+-            if (!detail::padding_candidate(value) || !detail::plan_padded_field(text, value, pos, plan)) return false;
++            if (!value.empty() && static_cast<unsigned char>(value.front()) >= 128) return false;
++            if (!detail::plan_padded_string<false>(text, value, plan)) return false;
+             submit_planned_string<true>(lv, loc, text, value, plan);
+         }
+         return true;

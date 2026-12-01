@@ -21,6 +21,11 @@ struct counting_sink final : chlog::view_sink {
     }
 };
 
+struct owning_counting_sink final : chlog::sink {
+    std::size_t bytes = 0, records = 0;
+    void log(const chlog::log_event& event) override { bytes += event.payload.size(); ++records; }
+};
+
 template <class Work>
 void measure(std::string_view name, std::size_t iterations, Work work) {
     const auto start = clock_type::now();
@@ -30,7 +35,7 @@ void measure(std::string_view name, std::size_t iterations, Work work) {
               << " seconds=" << seconds << " bytes=" << bytes << '\n';
 }
 
-template <class Write>
+template <bool Owning = false, class Write>
 void logging(std::string_view name, std::size_t iterations, Write write) {
     if (!selected(name)) return;
     chlog::logger_config config;
@@ -38,7 +43,7 @@ void logging(std::string_view name, std::size_t iterations, Write write) {
     config.single_threaded = true;
     config.flush_on_level = chlog::level::off;
     chlog::logger logger(config);
-    auto output = std::make_shared<counting_sink>();
+    auto output = std::make_shared<std::conditional_t<Owning, owning_counting_sink, counting_sink>>();
     logger.add_sink(output);
     for (std::size_t i = 0; i < 1000; ++i) write(logger, i);
     output->bytes = output->records = 0;
@@ -51,8 +56,9 @@ void logging(std::string_view name, std::size_t iterations, Write write) {
     });
 }
 
-void async_rendering(std::size_t iterations) {
-    if (!selected("async_pattern_8")) return;
+void async_rendering(std::size_t iterations, std::size_t producers_count) {
+    const auto name = "async_pattern_" + std::to_string(producers_count);
+    if (!selected(name)) return;
     struct rendered_sink final : chlog::view_sink {
         std::size_t bytes = 0, records = 0;
         void consume(const chlog::log_event_view& event) override {
@@ -72,18 +78,46 @@ void async_rendering(std::size_t iterations) {
     chlog::logger logger(config);
     auto output = std::make_shared<rendered_sink>();
     logger.add_sink(output);
-    std::barrier start(9);
+    std::barrier start(static_cast<std::ptrdiff_t>(producers_count + 1));
     std::vector<std::thread> producers;
-    for (std::size_t t = 0; t < 8; ++t) producers.emplace_back([&, t] {
+    for (std::size_t t = 0; t < producers_count; ++t) producers.emplace_back([&, t] {
         start.arrive_and_wait();
-        for (std::size_t i = t; i < iterations; i += 8) logger.info("message {}", i);
+        for (std::size_t i = t; i < iterations; i += producers_count) logger.info("message {}", i);
     });
-    measure("async_pattern_8", iterations, [&] {
+    measure(name, iterations, [&] {
         start.arrive_and_wait();
         for (auto& producer : producers) producer.join();
         logger.shutdown();
         if (output->records != iterations || logger.stats().errors || logger.stats().dropped)
             throw std::runtime_error("async benchmark lost records");
+        return output->bytes;
+    });
+}
+
+void synchronous_rendering(std::size_t iterations, bool single_threaded) {
+    const auto name = single_threaded ? "sync_default_pattern_st" : "sync_default_pattern_mt";
+    if (!selected(name)) return;
+    struct rendered_sink final : chlog::view_sink {
+        std::size_t bytes = 0, records = 0;
+        void consume(const chlog::log_event_view& event) override {
+            chlog::detail::text_buffer buffer;
+            render_to(event, buffer);
+            bytes += buffer.size(); ++records;
+        }
+    };
+    chlog::logger_config config;
+    config.single_threaded = single_threaded;
+    config.parallel_sinks = false;
+    config.flush_on_level = chlog::level::off;
+    chlog::logger logger(config);
+    auto output = std::make_shared<rendered_sink>();
+    logger.add_sink(output);
+    for (int i = 0; i < 1000; ++i) logger.info("message {}", i);
+    output->bytes = output->records = 0;
+    measure(name, iterations, [&] {
+        for (std::size_t i = 0; i < iterations; ++i) logger.info("message {}", i);
+        logger.shutdown();
+        if (output->records != iterations || logger.stats().errors) throw std::runtime_error("render benchmark lost records");
         return output->bytes;
     });
 }
@@ -99,14 +133,23 @@ int main(int argc, char** argv) try {
     });
     const std::string payload(1024, 'x');
     logging("format_long", iterations, [&](auto& logger, auto) { logger.info("[{:>1028}]", payload); });
+    logging<true>("format_long_owning", iterations, [&](auto& logger, auto) { logger.info("[{:>1028}]", payload); });
+    const std::string short_payload(24, 'x');
+    logging("format_padded_short", iterations, [&](auto& logger, auto) { logger.info("[{:*^33}]", short_payload); });
+    const std::string unicode = "\xE4\xB8\xAD\xE6\x96\x87";
+    logging("format_padded_unicode", iterations, [&](auto& logger, auto) { logger.info("[{:>20}]", unicode); });
+    logging("format_string_prefix", iterations, [&](auto& logger, auto) { logger.info("prefix {} suffix", short_payload); });
     logging("runtime_specs", iterations, [](auto& logger, auto i) {
         logger.info(std::string_view("hex {:08x} float {:.3f} padded {:>8}"), i, 1.2345, "text");
     });
-    async_rendering(iterations);
+    async_rendering(iterations, 8);
+    async_rendering(iterations, 32);
+    synchronous_rendering(iterations, false);
+    synchronous_rendering(iterations, true);
 
     // Keep all threads alive until their IDs have been consumed: platforms may
     // recycle IDs immediately after join. No representation assumptions.
-    std::array<std::thread::id, 32> ids;
+    std::array<std::thread::id, 96> ids;
     std::binary_semaphore done{0};
     std::vector<std::thread> threads;
     for (std::size_t i = 0; i < ids.size(); ++i)
@@ -115,7 +158,7 @@ int main(int argc, char** argv) try {
             done.release();
         });
     for (std::size_t i = 0; i < ids.size(); ++i) ids[i] = threads[i].get_id();
-    for (std::size_t count : {1u, 8u, 32u}) {
+    for (std::size_t count : {1u, 8u, 32u, 64u, 96u}) {
         if (!selected("thread_ids_" + std::to_string(count))) continue;
         measure("thread_ids_" + std::to_string(count), iterations, [&] {
             std::size_t bytes = 0;
@@ -127,12 +170,21 @@ int main(int argc, char** argv) try {
     done.release();
     for (auto& thread : threads) thread.join();
 
-    for (bool escaped : {false, true}) {
-        if (!selected(escaped ? "json_controls" : "json_ascii")) continue;
+    for (auto name : {"json_ascii", "json_controls", "json_mixed", "json_sparse", "json_quotes", "json_utf8"}) {
+        if (!selected(name)) continue;
         std::string message(1024, 'x');
+        const bool escaped = std::string_view(name) == "json_controls";
+        const bool mixed = std::string_view(name) == "json_mixed";
+        const bool sparse = std::string_view(name) == "json_sparse";
+        const bool quotes = std::string_view(name) == "json_quotes";
         if (escaped) for (std::size_t i = 0; i < message.size(); ++i)
             message[i] = static_cast<char>(i % 32);
-        measure(escaped ? "json_controls" : "json_ascii", iterations, [&] {
+        if (mixed) for (std::size_t i = 0; i < message.size(); i += 64) message[i] = '\n';
+        if (sparse) message.back() = '\n';
+        if (quotes) for (std::size_t i = 63; i < message.size(); i += 64) message[i] = '"';
+        if (std::string_view(name) == "json_utf8") for (std::size_t i = 0; i + 3 <= message.size(); i += 8)
+            message.replace(i, 3, "\xE4\xB8\xAD");
+        measure(name, iterations, [&] {
             std::size_t bytes = 0;
             for (std::size_t i = 0; i < iterations; ++i) {
                 chlog::detail::text_buffer buffer;
@@ -140,6 +192,8 @@ int main(int argc, char** argv) try {
                 bytes += buffer.size();
                 std::atomic_signal_fence(std::memory_order_seq_cst);
             }
+            const auto expected_size = escaped ? 5504u : mixed || quotes ? 1040u : sparse ? 1025u : 1024u;
+            if (bytes != iterations * expected_size) throw std::runtime_error("JSON benchmark size mismatch");
             return bytes;
         });
     }

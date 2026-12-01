@@ -1,0 +1,19 @@
+FORMAT payload=64 iterations=10000 allocations=0 allocated_bytes=0 bytes=790000
+FORMAT payload=1024 iterations=10000 allocations=0 allocated_bytes=0 bytes=10390000
+FORMAT payload=16384 iterations=10000 allocations=20000 allocated_bytes=409720000 bytes=163990000
+RENDER pattern={msg} iterations=10000 seconds=0.000218208 allocations=10000 bytes=572000
+BUFFER pattern={msg} payload=128 iterations=10000 seconds=5.6542e-05 allocations=0 allocated_bytes=0 bytes=1862129
+BUFFER pattern={msg} payload=1024 iterations=10000 seconds=0.000184125 allocations=0 allocated_bytes=0 bytes=12113154
+RENDER pattern=[{date} {time}.{ms}][{lvl}][{name}] {msg} iterations=10000 seconds=0.000527042 allocations=10000 bytes=1089000
+BUFFER pattern=[{date} {time}.{ms}][{lvl}][{name}] {msg} payload=128 iterations=10000 seconds=0.000190125 allocations=0 allocated_bytes=0 bytes=2849176
+BUFFER pattern=[{date} {time}.{ms}][{lvl}][{name}] {msg} payload=1024 iterations=10000 seconds=0.000400333 allocations=0 allocated_bytes=0 bytes=13570248
+RENDER pattern={json} iterations=10000 seconds=0.000684584 allocations=10000 bytes=2074890
+BUFFER pattern={json} payload=128 iterations=10000 seconds=0.00044575 allocations=0 allocated_bytes=0 bytes=4734043
+BUFFER pattern={json} payload=1024 iterations=10000 seconds=0.00143637 allocations=0 allocated_bytes=0 bytes=16354092
+MEMORY queue_capacity=65536 allocated_bytes=4736064 allocations=10
+ASYNC_NAME iterations=10000 allocated_bytes=0 allocations=0 processed=10001
+REGISTRATION sinks=16 allocated_bytes=2656 allocations=47
+REGISTRATION sinks=256 allocated_bytes=42976 allocations=767
+REGISTRATION sinks=1024 allocated_bytes=172000 allocations=3071
+END_TO_END case=sync_pattern iterations=10000 seconds=0.00114046 bytes=1008890
+END_TO_END case=async_pattern iterations=10000 seconds=0.00101846 bytes=1008890

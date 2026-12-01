@@ -11,12 +11,14 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--revision', action='append', required=True, metavar='NAME=EXECUTABLE')
-    parser.add_argument('--driver', choices=('loggers', 'hotpaths'), required=True)
+    parser.add_argument('--driver', choices=('loggers', 'hotpaths', 'output'), required=True)
     parser.add_argument('--case', action='append', default=[], dest='cases')
     parser.add_argument('--iterations', type=int, default=3_000_000)
     parser.add_argument('--repeats', type=int, default=6)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
+    if args.driver == 'output' and args.cases:
+        parser.error('output driver runs all cases; omit --case')
     revisions = {}
     for spec in args.revision:
         name, sep, executable = spec.partition('=')
@@ -46,15 +48,15 @@ def main():
                 raise RuntimeError(f'{revision} failed:\n{result.stdout}\n{result.stderr}')
             samples = []
             for line in result.stdout.splitlines():
-                if not line.startswith(('HOTPATH ', 'RESULT ')):
+                if not line.startswith(('HOTPATH ', 'RESULT ', 'OUTPUT ')):
                     continue
                 fields = dict(item.split('=', 1) for item in line.split()[1:])
                 if fields.get('runner', 'chlog') != 'chlog':
                     continue
-                if args.driver == 'loggers':
+                if args.driver in ('loggers', 'output'):
                     calls = int(fields['calls'])
                     processed = 0 if fields['case'] == 'filtered_out' else calls
-                    if int(fields['processed']) != processed or int(fields['dropped']):
+                    if int(fields['processed']) != processed or int(fields.get('dropped', 0)):
                         raise RuntimeError(f'incomplete benchmark: {line}')
                 if float(fields['seconds']) <= 0:
                     raise RuntimeError(f'invalid timing: {line}')

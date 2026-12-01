@@ -59,6 +59,10 @@
     #include <format>
 #endif
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)
+#include <arm_neon.h>
+#endif
+
 namespace chlog {
 
 namespace detail {
@@ -199,9 +203,24 @@ inline constexpr std::size_t bare_max_fields = 8;
 // for the short format strings used in logging that setup costs more than
 // reading the text outright.
 inline bool has_no_braces(std::string_view text) noexcept {
-    for (const char c : text)
-        if (c == '{' || c == '}') return false;
-    return true;
+    if (text.size() < 8) {
+        for (const char c : text)
+            if (c == '{' || c == '}') return false;
+        return true;
+    }
+    const auto clear = [](const char* p) {
+        std::uint64_t word;
+        std::memcpy(&word, p, sizeof(word));
+        const auto open = word ^ (0x0101010101010101ULL * static_cast<unsigned char>('{'));
+        const auto close = word ^ (0x0101010101010101ULL * static_cast<unsigned char>('}'));
+        const auto matches = ((open - 0x0101010101010101ULL) & ~open) |
+                             ((close - 0x0101010101010101ULL) & ~close);
+        return (matches & 0x8080808080808080ULL) == 0;
+    };
+    const auto last = text.size() - 8;
+    for (std::size_t pos = 0; pos < last; pos += 8)
+        if (!clear(text.data() + pos)) return false;
+    return clear(text.data() + last);
 }
 
 // Returns the number of replacement fields, or -1 when the text uses anything
@@ -347,13 +366,182 @@ inline void emit_bare_fields(Output& out, const char* text, const bare_run* runs
     emit_bare_fields_impl(out, text, runs, std::index_sequence_for<Args...>{}, args...);
 }
 
+// Copies a short run inline instead of calling the C library. Record rendering is
+// a long series of small copies (literal runs, field separators, digits), and on
+// a dynamically linked target the call plus its lazy-binding stub costs more than
+// the handful of bytes it moves. Longer runs are still handed to memcpy.
+inline void copy_bytes(char* destination, const char* source, std::size_t count) noexcept {
+    // For short variable-length runs, copy the first and last word. The
+    // stores may overlap each other, and both loads stay inside the source.
+    if (count > 16) std::memcpy(destination, source, count);
+    else if (count >= 8) {
+        std::memcpy(destination, source, 8);
+        std::memcpy(destination + count - 8, source + count - 8, 8);
+    } else if (count >= 4) {
+        std::memcpy(destination, source, 4);
+        std::memcpy(destination + count - 4, source + count - 4, 4);
+    } else if (count) {
+        destination[0] = source[0];
+        destination[count / 2] = source[count / 2];
+        destination[count - 1] = source[count - 1];
+    }
+}
+
+template <class... Args>
+inline constexpr bool one_integer_field = sizeof...(Args) == 1 &&
+    ((std::is_integral_v<std::remove_cvref_t<Args>> &&
+      !std::is_same_v<std::remove_cvref_t<Args>, char> &&
+      !std::is_same_v<std::remove_cvref_t<Args>, bool>) && ...);
+
+// For a short format, both literal spans and any decimal integer fit on the
+// stack. The caller can borrow the result for immediate synchronous dispatch.
+template <class Integer>
+inline std::string_view short_integer_message(char (&buffer)[96], std::string_view text,
+                                              const bare_run* runs, Integer value) noexcept {
+    copy_bytes(buffer, text.data(), runs[0].size);
+    auto* first = buffer + runs[0].size;
+    auto* end = std::to_chars(first, first + 64, value).ptr;
+    copy_bytes(end, text.data() + runs[1].begin, runs[1].size);
+    return {buffer, static_cast<std::size_t>(end - buffer) + runs[1].size};
+}
+
 template <class Output, class... Args>
 inline bool format_bare_fields(Output& out, std::string_view text, const Args&... args) {
     constexpr auto max_runs = (std::min)(sizeof...(Args), bare_max_fields) + 1;
     bare_run runs[max_runs];
     if (!plan_bare_arguments<sizeof...(Args)>(text, runs)) return false;
     if (!bare_arguments_valid(args...)) return false;
+    if constexpr (std::is_same_v<Output, std::string> && one_integer_field<Args...>) {
+        if (text.size() <= 32) {
+            char storage[96];
+            out.append(short_integer_message(storage, text, runs, args...));
+            return true;
+        }
+    }
     emit_bare_fields(out, text.data(), runs, args...);
+    return true;
+}
+
+// Validate printable ASCII in whole words before rendering a padded field.
+inline bool printable_ascii(std::string_view value) noexcept {
+    std::size_t i = 0;
+    std::uint64_t invalid = 0;
+    for (; value.size() - i >= 8; i += 8) {
+        std::uint64_t word;
+        std::memcpy(&word, value.data() + i, sizeof(word));
+        const auto low = word & 0xE0E0E0E0E0E0E0E0ULL;
+        const auto del = word ^ 0x7F7F7F7F7F7F7F7FULL;
+        invalid |= word | ((low - 0x0101010101010101ULL) & ~low) |
+                          ((del - 0x0101010101010101ULL) & ~del);
+    }
+    if (invalid & 0x8080808080808080ULL) return false;
+    for (; i < value.size(); ++i)
+        if (static_cast<unsigned char>(value[i]) < 32 || static_cast<unsigned char>(value[i]) > 126) return false;
+    return true;
+}
+
+template <class Output>
+inline void append_padding(Output& out, std::size_t count, char fill) {
+    if (!count) return;
+    if constexpr (has_reserve_tail<Output>) {
+        std::memset(out.reserve_tail(count), fill, count);
+        out.commit_tail(count);
+    } else out.append(count, fill);
+}
+
+struct padded_string_plan {
+    std::size_t prefix = 0, suffix = 0;
+#if defined(CHLOG_USE_FMT)
+    // fmt benefits from the smaller routing frame; the std path keeps native
+    // counts to avoid slowing short padded fields with extra unpacking.
+    using padding_size = std::uint16_t;
+#else
+    using padding_size = std::size_t;
+#endif
+    padding_size left = 0, right = 0;
+    char fill = ' ';
+};
+
+// Restrict the shortcut to backends whose narrow formatter uses UTF-8 widths.
+#if (defined(CHLOG_USE_FMT) && defined(FMT_UNICODE) && FMT_UNICODE && FMT_VERSION >= 120000) || \
+    (!defined(CHLOG_USE_FMT) && defined(_LIBCPP_HAS_UNICODE) && _LIBCPP_HAS_UNICODE)
+inline constexpr bool unicode_padding = true;
+#else
+inline constexpr bool unicode_padding = false;
+#endif
+
+// Reject other Unicode shapes before parsing a width or entering the emitter.
+inline bool padding_candidate(std::string_view value) noexcept {
+    if (value.empty()) return true;
+    const auto first = static_cast<unsigned char>(value.front());
+    if (first < 128) return true;
+    return unicode_padding && first >= 0xe4 && first <= 0xe9 && value.size() % 3 == 0 &&
+           (static_cast<unsigned char>(value.back()) & 0xc0) == 0x80;
+}
+
+// Basic Han ideographs each occupy two columns and break between characters.
+// Validate every byte so combining marks and malformed input reach the backend.
+inline bool basic_han_width(std::string_view value, std::size_t& columns) noexcept {
+    if (value.size() % 3 != 0) return false;
+    for (std::size_t i = 0; i < value.size(); i += 3) {
+        const auto a = static_cast<unsigned char>(value[i]);
+        const auto b = static_cast<unsigned char>(value[i + 1]);
+        const auto c = static_cast<unsigned char>(value[i + 2]);
+        // U+4E00..U+9FFF, encoded as E4 B8 80 through E9 BF BF.
+        if (a < 0xe4 || a > 0xe9 || b < 0x80 || b > 0xbf ||
+            (a == 0xe4 && b < 0xb8) || c < 0x80 || c > 0xbf) return false;
+    }
+    columns = value.size() / 3 * 2;
+    return true;
+}
+
+inline bool plan_padded_field(std::string_view text, std::string_view value, std::size_t begin,
+                              padded_string_plan& plan) noexcept {
+    if (text.size() - begin < 4 || text[begin + 1] != ':') return false;
+    auto pos = begin + 2;
+    const auto aligned = [](char c) { return c == '<' || c == '>' || c == '^'; };
+    char alignment = '<', fill = ' ';
+    if (pos + 1 < text.size() && aligned(text[pos + 1])) {
+        fill = text[pos++];
+        if (fill < 32 || fill > 126 || fill == '{' || fill == '}') return false;
+        alignment = text[pos++];
+    } else if (aligned(text[pos])) alignment = text[pos++];
+    // Zero flags, dynamic widths, precision and large widths keep the backend.
+    if (pos == text.size() || text[pos] < '1' || text[pos] > '9') return false;
+    std::size_t width = 0;
+    while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+        width = width * 10 + static_cast<unsigned>(text[pos++] - '0');
+        if (width > 65535) return false;
+    }
+    if (pos == text.size() || text[pos] != '}' || !has_no_braces(text.substr(pos + 1))) return false;
+    auto columns = value.size();
+    if (!value.empty() && static_cast<unsigned char>(value.front()) >= 128) {
+        if constexpr (!unicode_padding) return false;
+        if (value.size() > width * 3 || !basic_han_width(value, columns)) return false;
+    } else if (!printable_ascii(value)) return false;
+    const auto padding = width > columns ? width - columns : 0;
+    const auto left = alignment == '>' ? padding : alignment == '^' ? padding / 2 : 0;
+    plan = {begin, pos + 1, static_cast<padded_string_plan::padding_size>(left), static_cast<padded_string_plan::padding_size>(padding - left), fill};
+    return true;
+}
+
+template <class Output>
+inline void emit_padded_string(Output& out, std::string_view text, std::string_view value,
+                               const padded_string_plan& plan) {
+    buffer_append(out, text.data(), plan.prefix);
+    append_padding(out, plan.left, plan.fill);
+    if (!value.empty()) buffer_append(out, value.data(), value.size());
+    append_padding(out, plan.right, plan.fill);
+    buffer_append(out, text.data() + plan.suffix, text.size() - plan.suffix);
+}
+
+template <class Output>
+inline bool format_padded_string(Output& out, std::string_view text, std::string_view value) {
+    padded_string_plan plan;
+    if (!padding_candidate(value)) return false;
+    const auto begin = text.find_first_of("{}");
+    if (begin == text.npos || text[begin] != '{' || !plan_padded_field(text, value, begin, plan)) return false;
+    emit_padded_string(out, text, value, plan);
     return true;
 }
 
@@ -373,6 +561,8 @@ inline void format_payload_to(std::string& out, format_string<Args...> fmt, Args
         out.clear();
         if (format_bare_fields(out, format_view<Args...>(fmt), args...)) return;
     }
+    if constexpr (plain_string_argument<Args...>)
+        if (format_padded_string(out, format_view<Args...>(fmt), std::string_view(args)...)) return;
 #if defined(CHLOG_USE_FMT)
     out = fmt::format(fmt, std::forward<Args>(args)...);
 #else
@@ -392,6 +582,8 @@ inline void vformat_payload_to(std::string& out, std::string_view fmt, Args&&...
         out.clear();
         if (format_bare_fields(out, fmt, args...)) return;
     }
+    if constexpr (plain_string_argument<Args...>)
+        if (format_padded_string(out, fmt, std::string_view(args)...)) return;
 #if defined(CHLOG_USE_FMT)
     out = fmt::vformat(fmt::string_view(fmt.data(), fmt.size()), fmt::make_format_args(args...));
 #else
@@ -578,18 +770,6 @@ inline std::tm localtime_safe(std::time_t t) noexcept {
 }
 
 namespace detail {
-
-// Copies a short run inline instead of calling the C library. Record rendering is
-// a long series of small copies (literal runs, field separators, digits), and on
-// a dynamically linked target the call plus its lazy-binding stub costs more than
-// the handful of bytes it moves. Longer runs are still handed to memcpy.
-inline void copy_bytes(char* destination, const char* source, std::size_t count) noexcept {
-    if (count <= 16) {
-        for (std::size_t i = 0; i < count; ++i) destination[i] = source[i];
-        return;
-    }
-    std::memcpy(destination, source, count);
-}
 
 // Storage blocks for records that outgrow the inline capacity of text_buffer.
 //
@@ -782,11 +962,45 @@ private:
         data_ = heap_.get();
         capacity_ = next;
     }
-    char inline_[512];
+    char inline_[2048];
     std::unique_ptr<char[]> heap_;
     char* data_ = inline_;
     std::size_t size_ = 0, capacity_ = sizeof(inline_);
 };
+
+// The file sink consumes both spans before returning from the callback.
+struct file_line : text_buffer {
+    std::string_view payload_tail;
+};
+
+template <class Output>
+inline void append_final_payload(Output& out, std::string_view payload) {
+    if constexpr (std::is_same_v<Output, file_line>) out.payload_tail = payload;
+    else out += payload;
+}
+
+// A view sink renders into one contiguous span. Check the complete size before
+// reserving so an oversized field fails before any bytes are committed.
+inline void emit_padded_string(text_buffer& out, std::string_view text, std::string_view value,
+                               const padded_string_plan& plan) {
+    const auto suffix = text.size() - plan.suffix;
+    const auto literals = plan.prefix + suffix;
+    const std::size_t padding = plan.left + plan.right;
+    constexpr auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+    if (value.size() > limit - padding || literals > limit - padding - value.size())
+        throw std::length_error("chlog: rendered record too large");
+    const auto size = literals + padding + value.size();
+    auto* dest = out.reserve_tail(size);
+    copy_bytes(dest, text.data(), plan.prefix);
+    dest += plan.prefix;
+    if (plan.left) std::memset(dest, plan.fill, plan.left);
+    dest += plan.left;
+    copy_bytes(dest, value.data(), value.size());
+    dest += value.size();
+    if (plan.right) std::memset(dest, plan.fill, plan.right);
+    copy_bytes(dest + plan.right, text.data() + plan.suffix, suffix);
+    out.commit_tail(size);
+}
 
 // The rendering helpers below are declared with the fast-formatting group much
 // earlier in this namespace, but this overload can only be written once
@@ -828,7 +1042,9 @@ struct buffer_allocator {
 // the buffer. Storage is allocated on first use and retained across rotation.
 class file_writer {
 public:
-    file_writer() = default;
+    explicit file_writer(std::size_t capacity = 64 * 1024) : buffer_capacity_(capacity) {
+        if (!capacity) throw std::invalid_argument("chlog: write buffer must be positive");
+    }
     file_writer(const file_writer&) = delete;
     file_writer& operator=(const file_writer&) = delete;
     ~file_writer() { try { close(); } catch (...) {} }
@@ -850,7 +1066,7 @@ public:
     }
     void write(const char* data, std::size_t size) {
         check();
-        if (buffer_ && size <= buffer_capacity - used_) {
+        if (buffer_ && size <= buffer_size_ - used_) {
             if (size) std::memcpy(buffer_.get() + used_, data, size);
             used_ += size;
             return;
@@ -858,15 +1074,34 @@ public:
         write_tail(data, size);
     }
     void write_line(std::string_view text) {
-        check();
-        if (buffer_ && text.size() < buffer_capacity - used_) {
-            if (!text.empty()) std::memcpy(buffer_.get() + used_, text.data(), text.size());
-            used_ += text.size();
-            buffer_[used_++] = '\n';
+        const auto used = used_;
+        if (!error_ && file_ && text.size() < buffer_size_ - used) {
+            auto* dest = buffer_.get() + used;
+            if (!text.empty()) std::memcpy(dest, text.data(), text.size());
+            dest[text.size()] = '\n';
+            used_ = used + text.size() + 1;
             return;
         }
-        write(text.data(), text.size());
-        write("\n", 1);
+        write_line_slow(text);
+    }
+    void write_line(file_line& line) {
+        const auto prefix = line.view();
+        const auto payload = line.payload_tail;
+        check();
+        const auto size = prefix.size() + payload.size();
+        const auto used = used_;
+        if (size < buffer_size_ - used) {
+            auto* dest = buffer_.get() + used;
+            if (!prefix.empty()) std::memcpy(dest, prefix.data(), prefix.size());
+            if (!payload.empty()) std::memcpy(dest + prefix.size(), payload.data(), payload.size());
+            dest[size] = '\n';
+            used_ = used + size + 1;
+            return;
+        }
+        // On a drain or first allocation, finish the line before handing
+        // any bytes to the writer. An allocation failure leaves no prefix.
+        line.append(payload);
+        write_line(line.view());
     }
     void flush() {
         check();
@@ -891,6 +1126,16 @@ public:
         if (std::fclose(file) != 0) fail();
     }
 private:
+    // Keep partial writes and first allocation outside the buffered hot path.
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void write_line_slow(std::string_view line) {
+        write(line.data(), line.size());
+        write("\n", 1);
+    }
     void write_direct(const char* data, std::size_t size) {
 #ifdef _WIN32
         const auto written = ::_fwrite_nolock(data, 1, size, file_);
@@ -907,17 +1152,32 @@ private:
         if (size) write_direct(buffer_.get(), size);
     }
     void write_tail(const char* data, std::size_t size) {
+        // Sparse files keep the original 4 KiB allocation. A busy stream grows
+        // once to its configured limit instead of draining every small block.
+        if (buffer_ && buffer_size_ < buffer_capacity_ && size <= buffer_capacity_ - used_) {
+            auto larger = std::unique_ptr<char[]>(new char[buffer_capacity_]);
+            if (used_) std::memcpy(larger.get(), buffer_.get(), used_);
+            if (size) std::memcpy(larger.get() + used_, data, size);
+            buffer_ = std::move(larger);
+            buffer_size_ = buffer_capacity_;
+            used_ += size;
+            return;
+        }
         if (used_) {
-            const auto count = (std::min)(size, buffer_capacity - used_);
+            const auto count = (std::min)(size, buffer_size_ - used_);
             std::memcpy(buffer_.get() + used_, data, count);
             used_ += count;
             data += count;
             size -= count;
             drain();
         }
-        if (size >= buffer_capacity) { write_direct(data, size); return; }
+        if (size >= buffer_capacity_) { write_direct(data, size); return; }
         if (!size) return;
-        if (!buffer_) buffer_.reset(new char[buffer_capacity]);
+        if (!buffer_ || size > buffer_size_) {
+            const auto initial = size >= 4096 ? buffer_capacity_ : (std::min)(buffer_capacity_, std::size_t{4096});
+            buffer_.reset(new char[initial]);
+            buffer_size_ = initial;
+        }
         std::memcpy(buffer_.get(), data, size);
         used_ = size;
     }
@@ -931,8 +1191,9 @@ private:
         throw std::ios_base::failure("chlog: log file I/O", std::error_code(error_, std::generic_category()));
     }
     std::FILE* file_ = nullptr;
-    static constexpr std::size_t buffer_capacity = 4096;
+    const std::size_t buffer_capacity_;
     std::unique_ptr<char[]> buffer_;
+    std::size_t buffer_size_ = 0;
     std::size_t used_ = 0;
     int error_ = 0;
 };
@@ -940,7 +1201,8 @@ private:
 struct time_parts {
     std::chrono::sys_seconds second{};
     bool valid = false;
-    std::array<char, 20> timestamp{};
+    int fraction = -1;
+    std::array<char, 24> timestamp{};
 };
 
 // Wall-clock sample used for record timestamps.
@@ -963,29 +1225,52 @@ inline std::chrono::system_clock::time_point wall_now() noexcept {
 #endif
 }
 
-inline const time_parts& cached_time(std::chrono::system_clock::time_point tp) {
+inline time_parts& cached_time(std::chrono::system_clock::time_point tp) {
     thread_local time_parts cache;
     const auto second = std::chrono::floor<std::chrono::seconds>(tp);
     if (!cache.valid || cache.second != second) {
         const auto tm = localtime_safe(static_cast<std::time_t>(second.time_since_epoch().count()));
         if (tm.tm_year < -1900 || tm.tm_year > 8099 ||
-            std::strftime(cache.timestamp.data(), cache.timestamp.size(), "%Y-%m-%d %H:%M:%S", &tm) == 0) {
+            std::strftime(cache.timestamp.data(), 20, "%Y-%m-%d %H:%M:%S", &tm) == 0) {
             constexpr char unavailable[] = "0000-00-00 00:00:00";
             std::copy(std::begin(unavailable), std::end(unavailable), cache.timestamp.begin());
         }
+        cache.fraction = -1; // strftime replaced the decimal point with NUL.
         cache.second = second;
         cache.valid = true;
     }
     return cache;
 }
 
+inline int millisecond_part(std::chrono::system_clock::time_point tp) noexcept {
+    const auto ms = std::chrono::floor<std::chrono::milliseconds>(tp.time_since_epoch()).count() % 1000;
+    return static_cast<int>(ms < 0 ? ms + 1000 : ms);
+}
+
+inline void write_milliseconds(char* digits, int ms) noexcept {
+    digits[0] = static_cast<char>('0' + ms / 100);
+    digits[1] = static_cast<char>('0' + ms / 10 % 10);
+    digits[2] = static_cast<char>('0' + ms % 10);
+}
+
 template <class Output>
 inline void append_milliseconds(Output& out, std::chrono::system_clock::time_point tp) {
-    auto ms = std::chrono::floor<std::chrono::milliseconds>(tp.time_since_epoch()).count() % 1000;
-    if (ms < 0) ms += 1000;
-    out.push_back(static_cast<char>('0' + ms / 100));
-    out.push_back(static_cast<char>('0' + ms / 10 % 10));
-    out.push_back(static_cast<char>('0' + ms % 10));
+    char digits[3];
+    write_milliseconds(digits, millisecond_part(tp));
+    out.append(digits, sizeof(digits));
+}
+
+// A full timestamp can be appended in one span. The calendar and fraction
+// belong to the same thread-local entry, including across out-of-order events.
+inline const char* cached_timestamp(std::chrono::system_clock::time_point tp) {
+    auto& cache = cached_time(tp);
+    const auto ms = millisecond_part(tp);
+    if (cache.fraction != ms) {
+        cache.timestamp[19] = '.';
+        write_milliseconds(cache.timestamp.data() + 20, ms);
+        cache.fraction = ms;
+    }
+    return cache.timestamp.data();
 }
 
 template <class Output, class T>
@@ -999,21 +1284,119 @@ inline bool has_zero_byte(std::uint64_t word) noexcept {
     return ((word - 0x0101010101010101ULL) & ~word & 0x8080808080808080ULL) != 0;
 }
 
+inline bool json_special_word(std::uint64_t word) noexcept {
+    // Evaluate all classifications together; logical short-circuit branches
+    // cost more on the common all-plain path.
+    return static_cast<unsigned>(has_zero_byte(word & 0xE0E0E0E0E0E0E0E0ULL)) |
+           static_cast<unsigned>(has_zero_byte(word ^ 0x2222222222222222ULL)) |
+           static_cast<unsigned>(has_zero_byte(word ^ 0x5C5C5C5C5C5C5C5CULL));
+}
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)
+inline uint8x16_t json_escape_flags(const char* ptr) noexcept {
+    const auto bytes = vld1q_u8(reinterpret_cast<const unsigned char*>(ptr));
+    return vorrq_u8(vcltq_u8(bytes, vdupq_n_u8(32)),
+        vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('"')), vceqq_u8(bytes, vdupq_n_u8('\\'))));
+}
+#endif
+inline std::size_t scan_json_plain(std::string_view s, std::size_t pos) noexcept {
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)
+    // Narrow the 16 byte flags to one nibble per byte. On little-endian
+    // targets the first set bit then locates the exact escape.
+    const auto first_escape = [](const char* ptr) {
+        const auto flags = json_escape_flags(ptr);
+        if constexpr (std::endian::native == std::endian::little) {
+            const auto mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(flags), 4)), 0);
+            return static_cast<unsigned>(std::countr_zero(mask)) / 4;
+        } else {
+            const auto halves = vreinterpretq_u64_u8(flags);
+            return vgetq_lane_u64(halves, 0) ? 0u : vgetq_lane_u64(halves, 1) ? 8u : 16u;
+        }
+    };
+    while (s.size() - pos >= 64) {
+        for (unsigned i = 0; i < 64; i += 16) {
+            const auto index = first_escape(s.data() + pos + i);
+            if (index != 16) return pos + i + index;
+        }
+        pos += 64;
+    }
+    while (s.size() - pos >= 16) {
+        const auto index = first_escape(s.data() + pos);
+        if (index != 16) return pos + index;
+        pos += 16;
+    }
+#else
+    while (s.size() - pos >= 16) {
+        std::uint64_t first, second;
+        std::memcpy(&first, s.data() + pos, 8);
+        if (json_special_word(first)) return pos;
+        std::memcpy(&second, s.data() + pos + 8, 8);
+        if (json_special_word(second)) return pos + 8;
+        pos += 16;
+    }
+#endif
+    if (s.size() - pos >= 8) {
+        std::uint64_t word;
+        std::memcpy(&word, s.data() + pos, 8);
+        if (!json_special_word(word)) pos += 8;
+    }
+    return pos;
+}
+
+template <class Output>
+inline void append_json_escape(Output& out, unsigned char c) {
+    constexpr char hex[] = "0123456789ABCDEF";
+    char escaped = 0;
+    switch (c) {
+        case '"': escaped = '"'; break;
+        case '\\': escaped = '\\'; break;
+        case '\b': escaped = 'b'; break;
+        case '\f': escaped = 'f'; break;
+        case '\n': escaped = 'n'; break;
+        case '\r': escaped = 'r'; break;
+        case '\t': escaped = 't'; break;
+        default:
+            const char bytes[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
+            out.append(bytes, sizeof(bytes));
+    }
+    if (escaped) {
+        const char bytes[] = {'\\', escaped};
+        out.append(bytes, sizeof(bytes));
+    }
+}
+
 template <class Output>
 inline void append_json_escaped(Output& out, std::string_view s) {
-    constexpr char hex[] = "0123456789ABCDEF";
     std::size_t begin = 0, pos = 0;
-    while (pos < s.size()) {
-        // Scan ordinary text eight bytes at a time without reading past the
-        // string or assuming alignment. UTF-8 bytes pass through unchanged.
-        while (s.size() - pos >= sizeof(std::uint64_t)) {
-            std::uint64_t word;
-            std::memcpy(&word, s.data() + pos, sizeof(word));
-            if (has_zero_byte(word & 0xE0E0E0E0E0E0E0E0ULL) ||
-                has_zero_byte(word ^ 0x2222222222222222ULL) ||
-                has_zero_byte(word ^ 0x5C5C5C5C5C5C5C5CULL)) break;
-            pos += sizeof(word);
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)
+    if constexpr (std::endian::native == std::endian::little) {
+        // Pairwise sums pack four sets of sixteen byte flags into one bit per
+        // input byte. Escape sparse blocks in order; dense blocks use runs.
+        constexpr uint8x16_t bits = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+        while (s.size() - pos >= 64) {
+            const auto* data = s.data() + pos;
+            const auto a = json_escape_flags(data), b = json_escape_flags(data + 16);
+            const auto c = json_escape_flags(data + 32), d = json_escape_flags(data + 48);
+            if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d)))) {
+                const auto ab = vpaddq_u8(vandq_u8(a, bits), vandq_u8(b, bits));
+                const auto cd = vpaddq_u8(vandq_u8(c, bits), vandq_u8(d, bits));
+                const auto pairs = vpaddq_u8(ab, cd);
+                auto mask = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(pairs, pairs)), 0);
+                if (std::popcount(mask) > 8) break;
+                do {
+                    const auto index = pos + static_cast<unsigned>(std::countr_zero(mask));
+                    if (index != begin) out.append(s.data() + begin, index - begin);
+                    append_json_escape(out, static_cast<unsigned char>(s[index]));
+                    begin = index + 1;
+                    mask &= mask - 1;
+                } while (mask);
+            }
+            pos += 64;
         }
+    }
+#endif
+    while (pos < s.size()) {
+        // Advance over plain words, then locate the exact escaped byte below.
+        pos = scan_json_plain(s, pos);
         while (pos < s.size()) {
             const auto c = static_cast<unsigned char>(s[pos]);
             if (c < 0x20 || c == '"' || c == '\\') break;
@@ -1021,24 +1404,12 @@ inline void append_json_escaped(Output& out, std::string_view s) {
         }
         if (pos == s.size()) break;
         if (pos != begin) out.append(s.data() + begin, pos - begin);
-        const auto c = static_cast<unsigned char>(s[pos++]);
-        char escaped = 0;
-        switch (c) {
-            case '"': escaped = '"'; break;
-            case '\\': escaped = '\\'; break;
-            case '\b': escaped = 'b'; break;
-            case '\f': escaped = 'f'; break;
-            case '\n': escaped = 'n'; break;
-            case '\r': escaped = 'r'; break;
-            case '\t': escaped = 't'; break;
-            default:
-                const char bytes[] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 15]};
-                out.append(bytes, sizeof(bytes));
-        }
-        if (escaped) {
-            const char bytes[] = {'\\', escaped};
-            out.append(bytes, sizeof(bytes));
-        }
+        // Consecutive escapes need no ordinary-text scan between bytes.
+        do {
+            const auto c = static_cast<unsigned char>(s[pos++]);
+            append_json_escape(out, c);
+        } while (pos < s.size() && (static_cast<unsigned char>(s[pos]) < 0x20 ||
+                                   s[pos] == '"' || s[pos] == '\\'));
         begin = pos;
     }
     if (pos != begin) out.append(s.data() + begin, pos - begin);
@@ -1046,12 +1417,7 @@ inline void append_json_escaped(Output& out, std::string_view s) {
 } // namespace detail
 
 inline std::string make_timestamp(std::chrono::system_clock::time_point tp) {
-    std::string out;
-    out.reserve(23);
-    out.append(detail::cached_time(tp).timestamp.data(), 19);
-    out.push_back('.');
-    detail::append_milliseconds(out, tp);
-    return out;
+    return {detail::cached_timestamp(tp), 23};
 }
 
 inline std::string date_string(std::chrono::system_clock::time_point tp) {
@@ -1068,28 +1434,63 @@ inline std::string thread_id_string(std::thread::id tid) {
     return oss.str();
 }
 
-inline const std::string& cached_thread_id(std::thread::id tid) {
-    // Async batches interleave producer IDs. Keep a bounded working set so a
-    // change of producer does not construct an iostream for every record. The
-    // most recent entry remains the first check on the single-producer path.
-    struct entry { std::thread::id id{}; std::string text; };
-    thread_local std::array<entry, 16> cache;
-    thread_local std::size_t recent = 0, count = 0, next = 0;
-    if (count && cache[recent].id == tid) return cache[recent].text;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (cache[i].id == tid) {
-            recent = i;
-            return cache[i].text;
+namespace detail {
+struct thread_id_cache {
+    static constexpr std::size_t capacity = 64;
+    struct entry {
+        std::thread::id id{};
+        std::string text;
+        bool valid = false;
+        unsigned char home = 0, next = 0;
+    };
+    std::array<entry, capacity> slots{};
+    // Only displaced entries are linked. Zero means no link; other values
+    // encode the slot index plus one, including slot zero.
+    std::array<unsigned char, capacity> displaced{};
+    std::size_t used = 0;
+
+    entry& resolve(std::thread::id tid, std::size_t home) {
+        for (auto link = displaced[home]; link; link = slots[link - 1].next)
+            if (slots[link - 1].id == tid) return slots[link - 1];
+
+        auto text = thread_id_string(tid);
+        auto i = home;
+        if (used < capacity) {
+            while (slots[i].valid) i = (i + 1) & (capacity - 1);
+            ++used;
+        } else if (slots[i].home != home) {
+            // Replacing a displaced entry in its physical slot must also
+            // remove it from the chain for its previous hash.
+            auto* link = &displaced[slots[i].home];
+            while (*link != i + 1) link = &slots[*link - 1].next;
+            *link = slots[i].next;
         }
+        auto& slot = slots[i];
+        slot.text = std::move(text);
+        slot.id = tid;
+        slot.valid = true;
+        slot.home = static_cast<unsigned char>(home);
+        if (i != home) {
+            slot.next = displaced[home];
+            displaced[home] = static_cast<unsigned char>(i + 1);
+        }
+        return slot;
     }
-    auto text = thread_id_string(tid); // Complete before replacing a valid entry.
-    const auto index = next;
-    cache[index].text = std::move(text);
-    cache[index].id = tid;
-    recent = index;
-    next = (next + 1) % cache.size();
-    if (count < cache.size()) ++count;
-    return cache[index].text;
+};
+} // namespace detail
+
+inline const std::string& cached_thread_id(std::thread::id tid) {
+    thread_local detail::thread_id_cache::entry* recent = nullptr;
+    if (recent && recent->id == tid) return recent->text;
+    thread_local detail::thread_id_cache cache;
+    auto hash = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(tid));
+    hash ^= hash >> 33;
+    hash *= 0xff51afd7ed558ccdULL;
+    hash ^= hash >> 33;
+    const auto home = static_cast<std::size_t>(hash & (cache.capacity - 1));
+    auto& slot = cache.slots[home];
+    recent = slot.valid && slot.id == tid ? &slot : &cache.resolve(tid, home);
+    return recent->text;
 }
 
 inline std::string json_escape(std::string_view s) {
@@ -1107,9 +1508,7 @@ inline void render_json_to(const Event& e, Output& out) {
                     std::char_traits<char>::length(e.loc.file_name()) +
                     std::char_traits<char>::length(e.loc.function_name()));
     out += "{\"ts\":\"";
-    out.append(cached_time(e.ts).timestamp.data(), 19);
-    out.push_back('.');
-    append_milliseconds(out, e.ts);
+    out.append(cached_timestamp(e.ts), 23);
     out += "\",\"lvl\":\"";
     out += level_name(e.lvl);
     out += "\",\"tid\":\"";
@@ -1135,12 +1534,43 @@ inline std::string render_json(const Event& e) {
     return out;
 }
 
+// The two built-in defaults have fixed structure. Rendering them directly
+// needs neither a per-sink compiled allocation nor shared snapshot ownership.
+template <bool ThreadId, class Event, class Output>
+inline void render_default_to(const Event& e, Output& out) {
+    if constexpr (std::is_same_v<Output, std::string>)
+        out.reserve(out.size() + e.payload.size() + e.name.size() + 80);
+    out.push_back('[');
+    out.append(cached_timestamp(e.ts), 23);
+    out += "][";
+    out += level_name(e.lvl);
+    if constexpr (ThreadId) {
+        out += "][tid=";
+        out += cached_thread_id(e.tid);
+    }
+    out += "][";
+    out += e.name;
+    out += "] ";
+    append_final_payload(out, e.payload);
+}
+
 class compiled_pattern {
     enum class token { literal, ts, date, time, ms, lvl, tid, name, msg, file, line, func };
     struct part { token kind; std::size_t begin; std::size_t size; };
     std::string pattern_;
     std::vector<part> parts_;
     bool needs_calendar_ = false;
+    unsigned char timestamp_prefix_parts_ = 0;
+
+    // Store a literal on the field before it. Only a leading literal needs
+    // a part of its own.
+    void add_literal(std::size_t begin, std::size_t size) {
+        if (parts_.empty()) parts_.push_back({token::literal, begin, size});
+        else {
+            parts_.back().begin = begin;
+            parts_.back().size = size;
+        }
+    }
 public:
     explicit compiled_pattern(std::string pattern) : pattern_(std::move(pattern)) {
         if (pattern_ == "{msg}" || pattern_ == "{json}") return;
@@ -1152,9 +1582,8 @@ public:
             if (std::string_view(pattern_).substr(pos).starts_with(calendar)) {
                 // This common spelling is exactly {ts}. Coalesce it while
                 // compiling, avoiding five separate parts on every record.
-                if (pos > literal) parts_.push_back({token::literal, literal, pos - literal});
+                if (pos > literal) add_literal(literal, pos - literal);
                 parts_.push_back({token::ts, 0, 0});
-                needs_calendar_ = true;
                 pos += calendar.size() - 1;
                 literal = pos + 1;
                 continue;
@@ -1164,15 +1593,21 @@ public:
             const auto key = std::string_view(pattern_).substr(pos + 1, end - pos - 1);
             for (std::size_t i = 1; i < std::size(names); ++i) {
                 if (key != names[i]) continue;
-                if (pos > literal) parts_.push_back({token::literal, literal, pos - literal});
+                if (pos > literal) add_literal(literal, pos - literal);
                 parts_.push_back({static_cast<token>(i), 0, 0});
-                if (i <= static_cast<std::size_t>(token::time)) needs_calendar_ = true;
+                if (static_cast<token>(i) == token::date || static_cast<token>(i) == token::time)
+                    needs_calendar_ = true;
                 pos = end;
                 literal = end + 1;
                 break;
             }
         }
-        if (literal < pattern_.size()) parts_.push_back({token::literal, literal, pattern_.size() - literal});
+        if (literal < pattern_.size()) add_literal(literal, pattern_.size() - literal);
+        // A leading timestamp and its adjacent literals have a fixed size.
+        // The file renderer can produce the whole prefix in one reservation.
+        const std::size_t first = !parts_.empty() && parts_[0].kind == token::literal ? 1 : 0;
+        if (first < parts_.size() && parts_[first].kind == token::ts)
+            timestamp_prefix_parts_ = static_cast<unsigned char>(first + 1);
     }
 
     template <class Event, class Output>
@@ -1182,25 +1617,46 @@ public:
         if constexpr (std::is_same_v<Output, std::string>)
             if (!parts_.empty()) out.reserve(out.size() + pattern_.size() + e.payload.size() + e.name.size() + 64);
         const auto* calendar = needs_calendar_ ? cached_time(e.ts).timestamp.data() : nullptr;
-        for (const auto& p : parts_) {
+        auto first = parts_.begin();
+        if constexpr (std::is_same_v<Output, file_line>) {
+            if (timestamp_prefix_parts_) {
+                const auto& ts = parts_[timestamp_prefix_parts_ - 1];
+                const auto leading = timestamp_prefix_parts_ == 2 ? parts_[0].size : 0;
+                const auto size = leading + 23 + ts.size;
+                const auto* stamp = cached_timestamp(e.ts);
+                auto* dest = out.reserve_tail(size);
+                copy_bytes(dest, pattern_.data(), leading);
+                std::memcpy(dest + leading, stamp, 23);
+                copy_bytes(dest + leading + 23, pattern_.data() + ts.begin, ts.size);
+                out.commit_tail(size);
+                first += timestamp_prefix_parts_;
+            }
+        }
+        for (; first != parts_.end(); ++first) {
+            const auto& p = *first;
             switch (p.kind) {
-                case token::literal: out.append(pattern_.data() + p.begin, p.size); break;
-                case token::ts:
-                    out.append(calendar, 19);
-                    out.push_back('.');
-                    append_milliseconds(out, e.ts);
-                    break;
+                case token::literal: break;
+                case token::ts: out.append(cached_timestamp(e.ts), 23); break;
                 case token::date: out.append(calendar, 10); break;
                 case token::time: out.append(calendar + 11, 8); break;
                 case token::ms: append_milliseconds(out, e.ts); break;
                 case token::lvl: out += level_name(e.lvl); break;
                 case token::tid: out += cached_thread_id(e.tid); break;
                 case token::name: out += e.name; break;
-                case token::msg: out += e.payload; break;
+                case token::msg:
+                    if constexpr (std::is_same_v<Output, file_line>) {
+                        if (!p.size && &p == &parts_.back()) {
+                            out.payload_tail = e.payload;
+                            return;
+                        }
+                    }
+                    out += e.payload;
+                    break;
                 case token::file: out += e.loc.file_name(); break;
                 case token::line: append_number(out, e.loc.line()); break;
                 case token::func: out += e.loc.function_name(); break;
             }
+            if (p.size) out.append(pattern_.data() + p.begin, p.size);
         }
     }
     template <class Event>
@@ -1215,7 +1671,7 @@ public:
 // =========================== Sink Interface ===========================
 
 class sink {
-    enum class pattern_kind : unsigned char { default_pattern, message, json, compiled };
+    enum class pattern_kind : unsigned char { default_pattern, logger_pattern, message, json, compiled };
 public:
     enum metadata : unsigned { timestamp = 1, thread_id = 2, logger_name = 4, source_location = 8, all_metadata = 15 };
     sink() = default;
@@ -1224,7 +1680,10 @@ public:
     virtual void set_pattern(std::string pat) {
         std::lock_guard<detail::compact_mutex> lock(pattern_mutex_);
         const auto kind = pat == "{msg}" ? pattern_kind::message
-                        : pat == "{json}" ? pattern_kind::json : pattern_kind::compiled;
+                        : pat == "{json}" ? pattern_kind::json
+                        : pat == "[{date} {time}.{ms}][{lvl}][{name}] {msg}" ? pattern_kind::default_pattern
+                        : pat == "[{date} {time}.{ms}][{lvl}][tid={tid}][{name}] {msg}" ? pattern_kind::logger_pattern
+                        : pattern_kind::compiled;
         auto compiled = kind == pattern_kind::compiled
             ? std::make_shared<const detail::compiled_pattern>(pat) : nullptr;
         // pattern_ remains available to derived sinks. Custom sinks reading it directly
@@ -1266,10 +1725,11 @@ protected:
             switch (pattern_kind_.load(std::memory_order_acquire)) {
                 case pattern_kind::message: out += e.payload; return;
                 case pattern_kind::json: detail::render_json_to(e, out); return;
-                case pattern_kind::default_pattern: default_pattern()->render_to(e, out); return;
+                case pattern_kind::default_pattern: detail::render_default_to<false>(e, out); return;
+                case pattern_kind::logger_pattern: detail::render_default_to<true>(e, out); return;
                 case pattern_kind::compiled: {
                     if (!thread_safe_) { compiled_->render_to(e, out); return; }
-                    if constexpr (std::is_same_v<Output, detail::text_buffer>) {
+                    if constexpr (std::is_same_v<Output, detail::text_buffer> || std::is_same_v<Output, detail::file_line>) {
                         // Local rendering has no user callback or I/O. Keep the
                         // snapshot alive with the lock instead of two refcounts.
                         std::lock_guard<detail::compact_mutex> lock(pattern_mutex_);
@@ -1294,7 +1754,12 @@ protected:
             switch (pattern_kind_.load(std::memory_order_acquire)) {
                 case pattern_kind::message: return std::string(e.payload);
                 case pattern_kind::json: return detail::render_json(e);
-                case pattern_kind::default_pattern: return default_pattern()->render(e);
+                case pattern_kind::default_pattern: {
+                    std::string out; detail::render_default_to<false>(e, out); return out;
+                }
+                case pattern_kind::logger_pattern: {
+                    std::string out; detail::render_default_to<true>(e, out); return out;
+                }
                 case pattern_kind::compiled: {
                     if (!thread_safe_) return compiled_->render(e);
                     std::shared_ptr<const detail::compiled_pattern> compiled;
@@ -1309,16 +1774,9 @@ protected:
         }
     }
 private:
-    std::shared_ptr<const detail::compiled_pattern> default_pattern() const {
-        std::lock_guard<detail::compact_mutex> lock(pattern_mutex_);
-        if (!compiled_)
-            compiled_ = std::make_shared<const detail::compiled_pattern>("[{date} {time}.{ms}][{lvl}][{name}] {msg}");
-        return compiled_;
-    }
     mutable detail::compact_mutex pattern_mutex_;
     std::atomic<pattern_kind> pattern_kind_{pattern_kind::default_pattern};
-    // Most sinks receive their logger's pattern before first use. Compile the
-    // standalone default only when rendering actually needs it.
+    // Only custom patterns need independent compiled snapshots.
     mutable std::shared_ptr<const detail::compiled_pattern> compiled_;
 };
 
@@ -1389,8 +1847,9 @@ private:
 
 class rotating_file_sink : public sink {
 public:
-    rotating_file_sink(std::filesystem::path path, std::size_t max_bytes, std::size_t max_files)
-        : path_(std::move(path)), max_bytes_(max_bytes), max_files_(max_files ? max_files : 1) {
+    rotating_file_sink(std::filesystem::path path, std::size_t max_bytes, std::size_t max_files,
+                       std::size_t write_buffer_bytes = 64 * 1024)
+        : path_(std::move(path)), max_bytes_(max_bytes), max_files_(max_files ? max_files : 1), file_(write_buffer_bytes) {
         if (max_bytes_ == 0) throw std::invalid_argument("chlog: max_bytes must be positive");
         if (!path_.parent_path().empty()) std::filesystem::create_directories(path_.parent_path());
         open();
@@ -1407,12 +1866,22 @@ private:
     template <class Event>
     void consume(const Event& e) {
         if (!accepts(e)) return;
-        if (message_pattern()) write_record(e.payload);
-        else {
-            detail::text_buffer line;
-            render_to(e, line);
-            write_record(line.view());
-        }
+        if (message_pattern()) write_record(std::string_view(e.payload));
+        else write_rendered(e);
+    }
+
+    // Keep the rendering buffer off the message-only call path.
+    template <class Event>
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void write_rendered(const Event& e) {
+        detail::file_line line;
+        render_to(e, line);
+        if (line.payload_tail.empty()) write_record(line.view());
+        else write_record<detail::file_line&>(line);
     }
 
 public:
@@ -1423,14 +1892,18 @@ public:
     }
 
 private:
-    void write_record(std::string_view line) {
+    // Pass a plain view by value. The split record borrows its render buffer.
+    template <class Line>
+    void write_record(Line line) {
+        auto size = line.size();
+        if constexpr (std::is_same_v<Line, detail::file_line&>) size += line.payload_tail.size();
         std::unique_lock<std::mutex> lk(m_, std::defer_lock);
         if (thread_safe_) lk.lock();
         if (!file_.is_open()) open();
         // Account for the newline before rotation; never split a record across files.
-        if (bytes_ > 0 && (bytes_ >= max_bytes_ || line.size() >= max_bytes_ - bytes_)) rotate();
+        if (bytes_ > 0 && (bytes_ >= max_bytes_ || size >= max_bytes_ - bytes_)) rotate();
         file_.write_line(line);
-        bytes_ += line.size() + 1;
+        bytes_ += size + 1;
     }
     std::filesystem::path numbered(std::size_t n) const {
         auto result = path_;
@@ -1463,7 +1936,8 @@ private:
 
 class daily_file_sink : public sink {
 public:
-    explicit daily_file_sink(std::filesystem::path dir) : dir_(std::move(dir)) {
+    explicit daily_file_sink(std::filesystem::path dir, std::size_t write_buffer_bytes = 64 * 1024)
+        : dir_(std::move(dir)), file_(write_buffer_bytes) {
         if (!dir_.empty()) std::filesystem::create_directories(dir_);
         open(date_string(std::chrono::system_clock::now()));
     }
@@ -1519,7 +1993,8 @@ private:
 
 class json_sink : public sink {
 public:
-    explicit json_sink(std::filesystem::path path) {
+    explicit json_sink(std::filesystem::path path, std::size_t write_buffer_bytes = 64 * 1024)
+        : file_(write_buffer_bytes) {
         if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
         file_.open(path);
     }
@@ -1599,6 +2074,16 @@ private:
     std::atomic<bool> flag_{false};
 };
 
+// On AArch64 SC load/store pairs avoid an unconditional read-modify-write
+// on the shared wake flag. Other architectures retain the exchange handshake.
+#if defined(__aarch64__)
+inline constexpr auto queue_publish_order = std::memory_order_seq_cst;
+inline constexpr auto queue_check_order = std::memory_order_seq_cst;
+#else
+inline constexpr auto queue_publish_order = std::memory_order_release;
+inline constexpr auto queue_check_order = std::memory_order_acquire;
+#endif
+
 struct queue_wait {
     std::atomic<bool> sleeping{false};
     std::binary_semaphore sem_not_empty{0};
@@ -1607,8 +2092,11 @@ struct queue_wait {
     std::atomic<std::size_t> space_waiters{0};
 
     void notify_data() noexcept {
-        // Always exchange: the consumer's acquire exchange synchronizes with
-        // publications which happened just before it armed the wait.
+#if defined(__aarch64__)
+        // Publication precedes this SC load. If it misses the consumer's SC
+        // arm, the subsequent SC readiness (or stop) check sees publication.
+        if (!sleeping.load(std::memory_order_seq_cst)) return;
+#endif
         if (sleeping.exchange(false, std::memory_order_acq_rel)) sem_not_empty.release();
     }
     void notify_space() noexcept {
@@ -1624,8 +2112,12 @@ struct queue_wait {
             if (ready() || stop.load(std::memory_order_acquire)) return;
             spin_backoff(retry);
         }
+#if defined(__aarch64__)
+        sleeping.store(true, std::memory_order_seq_cst);
+#else
         sleeping.exchange(true, std::memory_order_acq_rel);
-        if (ready() || stop.load(std::memory_order_acquire)) {
+#endif
+        if (ready() || stop.load(queue_check_order)) {
             // A producer may already own a pending release. Consume it before
             // arming another wait, so the binary semaphore never overflows.
             if (!sleeping.exchange(false, std::memory_order_acq_rel)) sem_not_empty.acquire();
@@ -1636,7 +2128,7 @@ struct queue_wait {
         }
     }
     void signal_stop() noexcept {
-        stop.store(true, std::memory_order_release);
+        stop.store(true, queue_publish_order);
         notify_data();
         notify_space();
     }
@@ -1666,43 +2158,32 @@ public:
         if (wait_ && wait_->stop.load(std::memory_order_acquire)) return false;
         std::size_t pos = tail_.load(std::memory_order_relaxed);
         cell* c;
+        unsigned conflicts = 0;
         for (;;) {
             c = &buffer_[index(pos)];
             const auto seq = c->seq.load(std::memory_order_acquire);
             const auto diff = static_cast<std::intptr_t>(seq - pos);
             if (diff == 0) {
                 if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) break;
+                // A producer that repeatedly loses its reservation lets another
+                // runnable thread progress before contending for the tail again.
+                if (++conflicts == 4) {
+                    std::this_thread::yield();
+                    conflicts = 0;
+                }
             } else if (diff < 0) return false;
             else pos = tail_.load(std::memory_order_relaxed);
         }
         std::construct_at(reinterpret_cast<T*>(c->storage), std::move(value));
-        c->seq.store(pos + 1, std::memory_order_release);
+        c->seq.store(pos + 1, queue_publish_order);
         if (wait_) wait_->notify_data();
         return true;
     }
 
     bool push_blocking(T&& value) {
         if (try_push(std::move(value))) return true;
-        if (!wait_) {
-            while (!try_push(std::move(value))) std::this_thread::yield();
-            return true;
-        }
-        // Join before sampling the epoch. In SC order, either the consumer
-        // observes this waiter and notifies, or our epoch load observes its
-        // publication and the retry sees the released slot / stop flag.
-        // The usual non-full producer path never touches the waiter count.
-        wait_->space_waiters.fetch_add(1, std::memory_order_seq_cst);
-        bool accepted = false;
-        for (;;) {
-            const auto epoch = wait_->space_epoch.load(std::memory_order_seq_cst);
-            if ((accepted = try_push(std::move(value)))) break;
-            if (wait_->stop.load(std::memory_order_acquire)) break;
-            wait_->space_epoch.wait(epoch, std::memory_order_acquire);
-        }
-        wait_->space_waiters.fetch_sub(1, std::memory_order_seq_cst);
-        return accepted;
+        return wait_for_space(std::move(value));
     }
-
     std::size_t pop_batch(std::vector<T>& out, std::size_t max_batch) {
         const auto n = pop_batch_unnotified(out, max_batch);
         if (n && wait_) wait_->notify_space();
@@ -1747,9 +2228,38 @@ public:
     std::size_t head() const noexcept { return head_.load(std::memory_order_acquire); }
     bool ready() const noexcept {
         const auto pos = head_.load(std::memory_order_relaxed);
-        return buffer_[index(pos)].seq.load(std::memory_order_acquire) == pos + 1;
+        return buffer_[index(pos)].seq.load(queue_check_order) == pos + 1;
     }
 private:
+    bool wait_for_space(T&& value) {
+        // Small rings frequently release a slot while a producer is joining
+        // the wait. Bound the retry count before entering the epoch protocol.
+        if (cap_ <= 32) {
+            for (unsigned retry = 0; retry < 8; ++retry) {
+                spin_backoff(retry);
+                if (try_push(std::move(value))) return true;
+            }
+        }
+        if (!wait_) {
+            while (!try_push(std::move(value))) std::this_thread::yield();
+            return true;
+        }
+        // Join before sampling the epoch. In SC order, either the consumer
+        // observes this waiter and notifies, or our epoch load observes its
+        // publication and the retry sees the released slot / stop flag.
+        // The usual non-full producer path never touches the waiter count.
+        wait_->space_waiters.fetch_add(1, std::memory_order_seq_cst);
+        bool accepted = false;
+        for (;;) {
+            const auto epoch = wait_->space_epoch.load(std::memory_order_seq_cst);
+            if ((accepted = try_push(std::move(value)))) break;
+            if (wait_->stop.load(std::memory_order_acquire)) break;
+            wait_->space_epoch.wait(epoch, std::memory_order_acquire);
+        }
+        wait_->space_waiters.fetch_sub(1, std::memory_order_seq_cst);
+        return accepted;
+    }
+
     struct cell {
         std::atomic<std::size_t> seq{0};
         alignas(T) unsigned char storage[sizeof(T)];
@@ -1970,12 +2480,19 @@ public:
     }
     // Blocks until at least one task is available or the queue stops. Returns 0
     // only once the queue has stopped and drained. The drained tasks are counted
-    // as active until the caller reports them with finish_batch().
-    std::size_t pop_batch(sink_task* out, std::size_t max) {
+    // as active until the caller reports them with finish_batch() or the next
+    // pop_batch()'s completed argument. Use exactly one completion path per batch.
+    std::size_t pop_batch(sink_task* out, std::size_t max, std::size_t completed = 0) {
         for (unsigned retry = 0; retry < 32; ++retry) {
-            if (hint_.load(std::memory_order_relaxed)) {
+            if (completed || hint_.load(std::memory_order_relaxed)) {
                 std::unique_lock<spin_mutex> lock(mutex_);
+                // Retire the previous batch and take the next under one lock.
+                // Account for completion before parking, so idle barriers also
+                // finish when no more work arrives.
+                active_ -= completed;
+                completed = 0;
                 const auto n = drain(out, max);
+                if (active_ == 0 && pending_ == 0 && idle_waiters_ != 0) idle_.notify_all();
                 const bool wake = n != 0 && space_waiters_ != 0;
                 lock.unlock();
                 if (wake) space_.notify_all();
@@ -2032,12 +2549,13 @@ private:
     // Requires the lock. Copies up to `max` tasks out, oldest first, and moves
     // them from the pending count to the active count.
     std::size_t drain(sink_task* out, std::size_t max) {
-        std::size_t count = 0;
-        while (count < max && pending_ != 0) {
-            out[count++] = buffer_[head_];
-            head_ = head_ + 1 == capacity_ ? 0 : head_ + 1;
-            --pending_;
-        }
+        const auto count = (std::min)(max, pending_);
+        const auto first = (std::min)(count, capacity_ - head_);
+        std::copy_n(buffer_.data() + head_, first, out);
+        std::copy_n(buffer_.data(), count - first, out + first);
+        head_ += first;
+        if (head_ == capacity_) head_ = count - first;
+        pending_ -= count;
         active_ += count;
         // Only this thread pushes the hint back down, and it holds the lock, so
         // no producer can be interleaved between the test and the store.
@@ -2274,8 +2792,7 @@ public:
     void log_raw(level lv, std::string_view message,
                  const std::source_location& loc = std::source_location::current()) {
         if (!should_log(lv)) return;
-        if (inline_dispatch()) { submit_view(lv, loc, message); return; }
-        submit(lv, loc, [&](std::string& out) { out.assign(message); }, message);
+        submit_message(lv, loc, message);
     }
 
     template <class... Args>
@@ -2517,20 +3034,23 @@ private:
         if (single_threaded_) increment_local(errors_);
         else errors_.fetch_add(1, std::memory_order_relaxed);
     }
+    void submit_message(level lv, const std::source_location& loc, std::string_view message) {
+        if (inline_dispatch()) { submit_view(lv, loc, message); return; }
+        submit(lv, loc, [&](std::string& out) { out.assign(message); }, message);
+    }
     template <class... Args>
     void submit_format(level lv, const std::source_location& loc, detail::format_string<Args...> fmt, Args&&... args) {
+        const auto text = detail::format_view<Args...>(fmt);
+        if constexpr (sizeof...(Args) == 0) {
+            if (detail::has_no_braces(text)) { submit_message(lv, loc, text); return; }
+        }
         if (inline_dispatch()) {
-            const auto text = detail::format_view<Args...>(fmt);
             if constexpr (detail::plain_string_argument<Args...>) {
                 if (text == "{}") { submit_view(lv, loc, std::string_view(args)...); return; }
             }
-            if constexpr (sizeof...(Args) == 0) {
-                if (detail::has_no_braces(text)) {
-                    submit_view(lv, loc, text);
-                    return;
-                }
-            }
-            if constexpr (detail::bare_field_arguments<Args...>) {
+            if constexpr (detail::plain_string_argument<Args...>) {
+                if (submit_string(lv, loc, text, std::string_view(args)...)) return;
+            } else if constexpr (detail::bare_field_arguments<Args...>) {
                 if (submit_bare(lv, loc, text, args...)) return;
             }
             submit_formatted_view(lv, loc, text, [&](auto& buffer) {
@@ -2550,14 +3070,16 @@ private:
     }
     template <class... Args>
     void submit_runtime(level lv, const std::source_location& loc, std::string_view fmt, Args&&... args) {
+        if constexpr (sizeof...(Args) == 0) {
+            if (detail::has_no_braces(fmt)) { submit_message(lv, loc, fmt); return; }
+        }
         if (inline_dispatch()) {
             if constexpr (detail::plain_string_argument<Args...>) {
                 if (fmt == "{}") { submit_view(lv, loc, std::string_view(args)...); return; }
             }
-            if constexpr (sizeof...(Args) == 0) {
-                if (detail::has_no_braces(fmt)) { submit_view(lv, loc, fmt); return; }
-            }
-            if constexpr (detail::bare_field_arguments<Args...>) {
+            if constexpr (detail::plain_string_argument<Args...>) {
+                if (submit_string(lv, loc, fmt, std::string_view(args)...)) return;
+            } else if constexpr (detail::bare_field_arguments<Args...>) {
                 if (submit_bare(lv, loc, fmt, args...)) return;
             }
             submit_formatted_view(lv, loc, fmt, [&](auto& buffer) {
@@ -2571,6 +3093,56 @@ private:
         }
         submit(lv, loc, [&](std::string& out) { detail::vformat_payload_to(out, fmt, std::forward<Args>(args)...); }, fmt);
     }
+    // Keep only routing in the caller. In particular, declining Unicode or a
+    // general format must not enter either of the 2 KiB rendering frames.
+#if defined(_MSC_VER)
+    __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((always_inline))
+#endif
+    bool submit_string(level lv, const std::source_location& loc, std::string_view text, std::string_view value) {
+        // One scan selects the ordinary string or padded-string path.
+        std::size_t pos = 0;
+        while (pos < text.size() && text[pos] != '{' && text[pos] != '}') ++pos;
+        if (text.size() - pos < 2 || text[pos] != '{') return false;
+        detail::padded_string_plan plan;
+        if (text[pos + 1] == '}') {
+            if (!detail::has_no_braces(text.substr(pos + 2))) return false;
+            plan.prefix = pos;
+            plan.suffix = pos + 2;
+            submit_planned_string<false>(lv, loc, text, value, plan);
+        } else {
+            if (!detail::padding_candidate(value) || !detail::plan_padded_field(text, value, pos, plan)) return false;
+            submit_planned_string<true>(lv, loc, text, value, plan);
+        }
+        return true;
+    }
+    template <bool Padded>
+    // Separate instantiations keep ordinary strings free of padding branches.
+    // Outlining this part also keeps its buffer out of the rejection path.
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    void submit_planned_string(level lv, const std::source_location& loc, std::string_view text,
+                               std::string_view value, const detail::padded_string_plan& plan) {
+        log_guard active(*this);
+        if (!active) return;
+        detail::text_buffer buffer;
+        bool rendered = false;
+        try {
+            if constexpr (Padded) detail::emit_padded_string(buffer, text, value, plan);
+            else {
+                buffer.append(text.data(), plan.prefix);
+                if (!value.empty()) buffer.append(value.data(), value.size());
+                buffer.append(text.data() + plan.suffix, text.size() - plan.suffix);
+            }
+            rendered = true;
+        }
+        catch (...) { error(); }
+        dispatch_view(lv, loc, rendered ? buffer.view() : text, active.sequence);
+    }
     // Renders the accepted subset straight into a stack buffer: no owning string
     // and no library formatting call. Returns false when the text is outside the
     // subset, having written nothing and taken no per-record bookkeeping, so the
@@ -2583,6 +3155,13 @@ private:
         if (!detail::bare_arguments_valid(args...)) return false;
         log_guard active(*this);
         if (!active) return true;
+        if constexpr (detail::one_integer_field<Args...>) {
+            if (text.size() <= 32) {
+                char storage[96];
+                dispatch_view(lv, loc, detail::short_integer_message(storage, text, runs, args...), active.sequence);
+                return true;
+            }
+        }
         detail::text_buffer buffer;
         bool rendered = false;
         try {
@@ -2661,10 +3240,11 @@ private:
             queued.seq = active.sequence;
             try { format(queued.payload); }
             catch (...) { error(); queued.payload = fallback; }
-            const int weight = level_weight(lv);
-            bool accepted = queue_->try_push(std::move(queued), weight);
-            if (!accepted && (!async_->config.drop_when_full || lv >= level::warn))
-                accepted = queue_->push_blocking(std::move(queued), weight);
+            const bool urgent = lv >= level::warn && lv <= level::critical;
+            const int weight = urgent ? 3 : 0;
+            const bool accepted = !async_->config.drop_when_full || lv >= level::warn
+                ? queue_->push_blocking(std::move(queued), weight)
+                : queue_->try_push(std::move(queued), weight);
             if (!accepted) async_->dropped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -2770,8 +3350,10 @@ private:
     void parallel_worker() {
         auto& pool = *parallel_;
         std::array<detail::sink_task, detail::sink_batch_max> batch{};
+        std::size_t completed = 0;
         for (;;) {
-            const auto n = pool.tasks->pop_batch(batch.data(), batch.size());
+            const auto n = pool.tasks->pop_batch(batch.data(), batch.size(), completed);
+            completed = 0;
             if (n == 0) {
                 if (pool.stop.load(std::memory_order_acquire)) break;
                 continue;
@@ -2782,7 +3364,7 @@ private:
                 if (task.job->flush_event) flush_one(*task.output);
                 finish_job(pool, *task.job);
             }
-            pool.tasks->finish_batch(n);
+            completed = n;
         }
     }
     template <class Event>

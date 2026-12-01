@@ -1,0 +1,17 @@
+revision,run,position,runner,case,calls,seconds,cps,processed,dropped
+copy_a,1,1,chlog,async_mt_weighted,10000000,0.582375,1.71711e+07,10000000,0
+copy_b,1,2,chlog,async_mt_weighted,10000000,0.501383,1.99448e+07,10000000,0
+copy_b,2,1,chlog,async_mt_weighted,10000000,0.442121,2.26182e+07,10000000,0
+copy_a,2,2,chlog,async_mt_weighted,10000000,0.673168,1.48551e+07,10000000,0
+copy_b,3,1,chlog,async_mt_weighted,10000000,0.470827,2.12392e+07,10000000,0
+copy_a,3,2,chlog,async_mt_weighted,10000000,0.426897,2.34248e+07,10000000,0
+copy_a,4,1,chlog,async_mt_weighted,10000000,0.406244,2.46158e+07,10000000,0
+copy_b,4,2,chlog,async_mt_weighted,10000000,0.404963,2.46936e+07,10000000,0
+copy_a,5,1,chlog,async_mt_weighted,10000000,0.466485,2.14369e+07,10000000,0
+copy_b,5,2,chlog,async_mt_weighted,10000000,0.618648,1.61643e+07,10000000,0
+copy_b,6,1,chlog,async_mt_weighted,10000000,0.633417,1.57874e+07,10000000,0
+copy_a,6,2,chlog,async_mt_weighted,10000000,0.442489,2.25995e+07,10000000,0
+copy_b,7,1,chlog,async_mt_weighted,10000000,0.406154,2.46212e+07,10000000,0
+copy_a,7,2,chlog,async_mt_weighted,10000000,0.428488,2.33379e+07,10000000,0
+copy_a,8,1,chlog,async_mt_weighted,10000000,0.476371,2.0992e+07,10000000,0
+copy_b,8,2,chlog,async_mt_weighted,10000000,0.481565,2.07656e+07,10000000,0
