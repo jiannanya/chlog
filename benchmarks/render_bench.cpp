@@ -77,7 +77,78 @@ public:
     std::size_t bytes = 0;
 };
 
+// Measure only warmed sink calls. Preparing the event, flushing, and checking
+// the delivered bytes stay outside the allocation counters.
+int file_allocations(const std::filesystem::path& directory) {
+    constexpr int warmup = 16, calls = 96;
+    for (std::size_t size : {16384u, 131072u}) {
+        const auto path = directory / std::to_string(size);
+        chlog::rotating_file_sink sink(path, 1u << 30, 1);
+        sink.set_pattern("{name}:{msg}");
+        chlog::log_event event;
+        event.name = "probe";
+        event.payload.assign(size, 'x');
+        for (int i = 0; i < warmup; ++i) sink.log(event);
+        allocation_count = 0;
+        allocated_bytes = 0;
+        track_allocations = true;
+        for (int i = 0; i < calls; ++i) sink.log(event);
+        track_allocations = false;
+        sink.flush();
+        const auto bytes = std::filesystem::file_size(path);
+        std::cout << "FILE size=" << size << " calls=" << calls << " allocations=" << allocation_count.load()
+                  << " allocated_bytes=" << allocated_bytes.load() << " bytes=" << bytes << '\n';
+        if (bytes != (size + event.name.size() + 2) * (warmup + calls)) return 1;
+    }
+    return 0;
+}
+
+// Compare requested C++ allocation bytes on both sides of the inline/file
+// buffer boundaries. All setup and output verification are outside the window.
+int pattern_allocations(const std::filesystem::path& directory) {
+    constexpr unsigned calls = 96;
+    chlog::log_event event;
+    event.name = "worker";
+    event.ts = std::chrono::system_clock::now();
+    for (const std::size_t size : {8u, 16384u, 131072u}) {
+        event.payload.assign(size, 'x');
+        for (const auto pattern : {"literal", "{name}", "{name}:{msg}", "{msg}/{msg}"}) {
+            render_sink sink;
+            sink.set_pattern(pattern);
+            sink.log(event);
+            const auto expected = sink.bytes;
+            allocation_count = allocated_bytes = 0;
+            track_allocations = true;
+            for (unsigned i = 0; i < calls; ++i) sink.log(event);
+            track_allocations = false;
+            if (sink.bytes != (calls + 1) * expected) return 1;
+            std::cout << "OWN pattern=" << pattern << " size=" << size << " calls=" << calls
+                      << " allocations=" << allocation_count << " allocated_bytes=" << allocated_bytes << '\n';
+        }
+        const auto dir = directory / std::to_string(size);
+        chlog::daily_file_sink sink(dir);
+        sink.set_pattern("{name}:{msg}");
+        for (unsigned i = 0; i < 16; ++i) sink.log(event);
+        allocation_count = allocated_bytes = 0;
+        track_allocations = true;
+        for (unsigned i = 0; i < calls; ++i) sink.log(event);
+        track_allocations = false;
+        sink.flush();
+        const auto bytes = std::filesystem::file_size(dir / (chlog::date_string(event.ts) + ".log"));
+        if (bytes != (calls + 16) * (size + event.name.size() + 2)) return 1;
+        std::cout << "DAILY size=" << size << " calls=" << calls
+                  << " allocations=" << allocation_count << " allocated_bytes=" << allocated_bytes << '\n';
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    const auto directory = std::filesystem::temp_directory_path() /
+        ("chlog-allocation-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!std::filesystem::create_directory(directory)) throw std::runtime_error("benchmark directory exists");
+    struct cleanup { std::filesystem::path path; ~cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); } } clean{directory};
+    if (argc == 2 && std::string_view(argv[1]) == "--file-allocations") return file_allocations(directory);
+    if (argc == 2 && std::string_view(argv[1]) == "--pattern-allocations") return pattern_allocations(directory);
     const auto iterations = argc > 1 ? std::strtoull(argv[1], nullptr, 10) : 100000;
     {
         chlog::logger_config config;
@@ -92,10 +163,6 @@ int main(int argc, char** argv) {
                   << " allocations=" << allocation_count << " allocated_bytes=" << allocated_bytes << '\n';
         if (allocation_count || output->bytes != iterations * 1030) return 1;
     }
-    const auto directory = std::filesystem::temp_directory_path() /
-        ("chlog-allocation-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::filesystem::create_directory(directory);
-    struct cleanup { std::filesystem::path path; ~cleanup() { std::error_code ec; std::filesystem::remove_all(path, ec); } } clean{directory};
     for (std::size_t capacity : {4096u, 65536u}) {
         chlog::detail::file_writer file(capacity);
         file.open(directory / std::to_string(capacity));

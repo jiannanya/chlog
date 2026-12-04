@@ -1,5 +1,6 @@
 #include <chlog/chlog.hpp>
 
+#include <charconv>
 #include <cstdlib>
 #include <iomanip>
 
@@ -28,7 +29,7 @@ void verify(const std::filesystem::path& path, std::string_view payload, std::ui
     if (!input.eof() || count != calls) throw std::runtime_error("missing benchmark records");
 }
 
-void run(std::string_view library, int mode, bool pattern, std::size_t payload_bytes,
+double run(std::string_view library, int mode, bool pattern, std::size_t payload_bytes,
          std::uint64_t calls, const std::filesystem::path& directory, bool report = true) {
     const auto path = directory / "output.log";
     const std::string payload(payload_bytes, 'x');
@@ -83,12 +84,13 @@ void run(std::string_view library, int mode, bool pattern, std::size_t payload_b
     verify(path, payload, calls, pattern);
     const auto bytes = std::filesystem::file_size(path);
     std::filesystem::remove(path);
-    if (!report) return;
+    if (!report) return seconds;
     std::cout << std::setprecision(10) << "OUTPUT runner=" << library
               << " case=" << (mode == 0 ? "sync_st" : mode == 1 ? "sync_mt" : "async_mt")
               << (pattern ? "_pattern" : "_message") << "_" << payload_bytes
               << " calls=" << calls << " seconds=" << seconds << " cps=" << calls / seconds
               << " bytes=" << bytes << " processed=" << calls << '\n';
+    return seconds;
 }
 } // namespace
 
@@ -97,16 +99,34 @@ int main(int argc, char** argv) try {
     if (!calls) throw std::invalid_argument("iterations must be positive");
     bool spdlog_first = false;
     auto short_calls = calls;
+    std::size_t payload = 0;
+    int selected_mode = -1;
+    bool selected_pattern = false;
     for (int i = 2; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--spdlog-first") spdlog_first = true;
         else if (std::string_view(argv[i]) == "--short-iters" && i + 1 < argc) {
             short_calls = std::strtoull(argv[++i], nullptr, 10);
             if (!short_calls) throw std::invalid_argument("short iterations must be positive");
+        } else if (std::string_view(argv[i]) == "--file-case" && i + 3 < argc) {
+            const std::string_view mode = argv[++i], format = argv[++i];
+            selected_mode = mode == "sync_st" ? 0 : mode == "sync_mt" ? 1 : mode == "async_mt" ? 2 : -1;
+            selected_pattern = format == "pattern";
+            std::string_view size = argv[++i];
+            const auto result = std::from_chars(size.data(), size.data() + size.size(), payload);
+            if (selected_mode < 0 || (!selected_pattern && format != "message") ||
+                result.ec != std::errc{} || result.ptr != size.data() + size.size())
+                throw std::invalid_argument("expected --file-case sync_st|sync_mt|async_mt pattern|message BYTES");
         } else throw std::invalid_argument("unknown benchmark argument");
     }
     const auto directory = std::filesystem::temp_directory_path() /
         ("chlog-output-bench-" + std::to_string(bench_clock::now().time_since_epoch().count()));
     if (!std::filesystem::create_directory(directory)) throw std::runtime_error("output directory exists");
+    if (selected_mode >= 0) {
+        run("chlog", selected_mode, selected_pattern, payload, 32, directory, false);
+        run("chlog", selected_mode, selected_pattern, payload, calls, directory);
+        std::filesystem::remove(directory);
+        return 0;
+    }
     std::cout << "META queue_capacity=65536 flush=drained_file_buffers newline=LF rotation=disabled warmup_calls=10000";
     std::cout << " chlog_file_sink_bytes=" << sizeof(chlog::rotating_file_sink);
 #if defined(CHLOG_USE_FMT)
@@ -133,6 +153,7 @@ int main(int argc, char** argv) try {
 #endif
     }
     std::filesystem::remove(directory);
+    return 0;
 } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

@@ -1,0 +1,239 @@
+--- a/include/chlog/chlog.hpp
++++ b/include/chlog/chlog.hpp
+@@ -366,6 +366,14 @@
+     emit_bare_fields_impl(out, text, runs, std::index_sequence_for<Args...>{}, args...);
+ }
+ 
++// For Width <= count <= 2 * Width the ends cover the whole run. Both
++// reads stay in range and overlapping stores write identical bytes.
++template <std::size_t Width>
++inline void copy_ends(char* dest, const char* source, std::size_t count) noexcept {
++    std::memcpy(dest, source, Width);
++    std::memcpy(dest + (count - Width), source + (count - Width), Width);
++}
++
+ // Copies a short run inline instead of calling the C library. Record rendering is
+ // a long series of small copies (literal runs, field separators, digits), and on
+ // a dynamically linked target the call plus its lazy-binding stub costs more than
+@@ -374,13 +382,9 @@
+     // For short variable-length runs, copy the first and last word. The
+     // stores may overlap each other, and both loads stay inside the source.
+     if (count > 16) std::memcpy(destination, source, count);
+-    else if (count >= 8) {
+-        std::memcpy(destination, source, 8);
+-        std::memcpy(destination + count - 8, source + count - 8, 8);
+-    } else if (count >= 4) {
+-        std::memcpy(destination, source, 4);
+-        std::memcpy(destination + count - 4, source + count - 4, 4);
+-    } else if (count) {
++    else if (count >= 8) copy_ends<8>(destination, source, count);
++    else if (count >= 4) copy_ends<4>(destination, source, count);
++    else if (count) {
+         destination[0] = source[0];
+         destination[count / 2] = source[count / 2];
+         destination[count - 1] = source[count - 1];
+@@ -422,22 +426,15 @@
+     return true;
+ }
+ 
+-// Validate printable ASCII in whole words before rendering a padded field.
++// Subtracting space maps printable ASCII to [0, 94]. Control bytes wrap
++// above that range. A maximum reduction lets the compiler scan in vectors.
+ inline bool printable_ascii(std::string_view value) noexcept {
+-    std::size_t i = 0;
+-    std::uint64_t invalid = 0;
+-    for (; value.size() - i >= 8; i += 8) {
+-        std::uint64_t word;
+-        std::memcpy(&word, value.data() + i, sizeof(word));
+-        const auto low = word & 0xE0E0E0E0E0E0E0E0ULL;
+-        const auto del = word ^ 0x7F7F7F7F7F7F7F7FULL;
+-        invalid |= word | ((low - 0x0101010101010101ULL) & ~low) |
+-                          ((del - 0x0101010101010101ULL) & ~del);
+-    }
+-    if (invalid & 0x8080808080808080ULL) return false;
+-    for (; i < value.size(); ++i)
+-        if (static_cast<unsigned char>(value[i]) < 32 || static_cast<unsigned char>(value[i]) > 126) return false;
+-    return true;
++    unsigned char largest = 0;
++    for (unsigned char c : value) {
++        const auto offset = static_cast<unsigned char>(c - 32);
++        largest = (std::max)(largest, offset);
++    }
++    return largest <= 94;
+ }
+ 
+ template <class Output>
+@@ -1077,9 +1074,14 @@
+         const auto used = used_;
+         if (!error_ && file_ && text.size() < buffer_size_ - used) {
+             auto* dest = buffer_.get() + used;
+-            if (!text.empty()) std::memcpy(dest, text.data(), text.size());
+-            dest[text.size()] = '\n';
+-            used_ = used + text.size() + 1;
++            const auto count = text.size();
++            if (count > 128) std::memcpy(dest, text.data(), count);
++            else if (count >= 64) copy_ends<64>(dest, text.data(), count);
++            else if (count >= 32) copy_ends<32>(dest, text.data(), count);
++            else if (count >= 16) copy_ends<16>(dest, text.data(), count);
++            else copy_bytes(dest, text.data(), count);
++            dest[count] = '\n';
++            used_ = used + count + 1;
+             return;
+         }
+         write_line_slow(text);
+@@ -1098,8 +1100,20 @@
+             used_ = used + size + 1;
+             return;
+         }
+-        // On a drain or first allocation, finish the line before handing
+-        // any bytes to the writer. An allocation failure leaves no prefix.
++        if (payload.size() > block_retain_limit) {
++            if (payload.size() >= buffer_capacity_) {
++                write_large_line(prefix, payload);
++                return;
++            }
++            if (buffer_size_ == buffer_capacity_) {
++                // The configured buffer can drain but no longer grows.
++                write(prefix.data(), prefix.size());
++                write_line(payload);
++                return;
++            }
++        }
++        // Assemble ordinary lines before a drain or any growth of the file
++        // buffer. An allocation failure must never leave a partial prefix.
+         line.append(payload);
+         write_line(line.view());
+     }
+@@ -1135,6 +1149,25 @@
+     void write_line_slow(std::string_view line) {
+         write(line.data(), line.size());
+         write("\n", 1);
++    }
++    void write_large_line(std::string_view prefix, std::string_view payload) {
++        // Reserve space for the newline before emitting any part of the record.
++        if (!buffer_) {
++            const auto initial = (std::min)(buffer_capacity_, std::size_t{4096});
++            buffer_.reset(new char[initial]);
++            buffer_size_ = initial;
++        }
++        if (prefix.size() <= buffer_size_ - used_) {
++            if (!prefix.empty()) std::memcpy(buffer_.get() + used_, prefix.data(), prefix.size());
++            used_ += prefix.size();
++            drain();
++        } else {
++            drain();
++            write_direct(prefix.data(), prefix.size());
++        }
++        write_direct(payload.data(), payload.size());
++        buffer_[0] = '\n';
++        used_ = 1;
+     }
+     void write_direct(const char* data, std::size_t size) {
+ #ifdef _WIN32
+@@ -1343,7 +1376,7 @@
+ }
+ 
+ template <class Output>
+-inline void append_json_escape(Output& out, unsigned char c) {
++constexpr void append_json_escape(Output& out, unsigned char c) {
+     constexpr char hex[] = "0123456789ABCDEF";
+     char escaped = 0;
+     switch (c) {
+@@ -1364,13 +1397,76 @@
+     }
+ }
+ 
++#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)
++struct alignas(8) json_byte_encoding {
++    char bytes[7]{};
++    unsigned char length = 0;
++
++    constexpr void append(const char* text, std::size_t size) {
++        std::copy_n(text, size, bytes);
++        length = static_cast<unsigned char>(size);
++    }
++};
++
++static_assert(sizeof(json_byte_encoding) == 8);
++
++inline constexpr auto json_byte_encodings = [] {
++    std::array<json_byte_encoding, 256> table{};
++    for (std::size_t i = 0; i < table.size(); ++i) {
++        const char c = static_cast<char>(i);
++        if (i < 32 || c == '"' || c == '\\') append_json_escape(table[i], static_cast<unsigned char>(i));
++        else table[i].append(&c, 1);
++    }
++    return table;
++}();
++
++template <class Output>
++inline void append_sparse_json_escape(Output& out, std::string_view plain, unsigned char c) {
++    if constexpr (has_reserve_tail<Output>) {
++        const auto& encoding = json_byte_encodings[c];
++        const auto count = plain.size();
++        auto* dest = out.reserve_tail(count + encoding.length);
++        if (count >= 32 && count <= 64) copy_ends<32>(dest, plain.data(), count);
++        else copy_bytes(dest, plain.data(), count);
++        if (encoding.length == 2) std::memcpy(dest + count, encoding.bytes, 2);
++        else std::memcpy(dest + count, encoding.bytes, 6);
++        out.commit_tail(count + encoding.length);
++    } else {
++        if (!plain.empty()) out.append(plain.data(), plain.size());
++        append_json_escape(out, c);
++    }
++}
++
++template <class Output>
++#if defined(_MSC_VER)
++__declspec(noinline)
++#elif defined(__GNUC__) || defined(__clang__)
++__attribute__((noinline))
++#endif
++inline void append_dense_json_block(Output& out, std::string_view s, std::size_t begin, std::size_t pos) {
++    if (pos != begin) out.append(s.data() + begin, pos - begin);
++    const char* input = s.data() + pos;
++    // Each encoding occupies at most six bytes. Copies can overlap the unused
++    // end of a previous encoding, staying inside the scratch buffer even for
++    // the last input byte. Append only the bytes used by the complete block.
++    char block[64 * 6 + 2];
++    char* dest = block;
++    for (std::size_t i = 0; i < 64; ++i) {
++        const auto& encoding = json_byte_encodings[static_cast<unsigned char>(input[i])];
++        std::memcpy(dest, &encoding, sizeof(encoding));
++        dest += encoding.length;
++    }
++    out.append(block, static_cast<std::size_t>(dest - block));
++}
++#endif
++
+ template <class Output>
+ inline void append_json_escaped(Output& out, std::string_view s) {
+     std::size_t begin = 0, pos = 0;
+ #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)
+     if constexpr (std::endian::native == std::endian::little) {
+         // Pairwise sums pack four sets of sixteen byte flags into one bit per
+-        // input byte. Escape sparse blocks in order; dense blocks use runs.
++        // input byte. Emit sparse escapes in order and encode dense blocks in bulk.
+         constexpr uint8x16_t bits = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+         while (s.size() - pos >= 64) {
+             const auto* data = s.data() + pos;
+@@ -1381,11 +1477,16 @@
+                 const auto cd = vpaddq_u8(vandq_u8(c, bits), vandq_u8(d, bits));
+                 const auto pairs = vpaddq_u8(ab, cd);
+                 auto mask = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(pairs, pairs)), 0);
+-                if (std::popcount(mask) > 8) break;
++                if (std::popcount(mask) > 8) [[unlikely]] {
++                    append_dense_json_block(out, s, begin, pos);
++                    pos += 64;
++                    begin = pos;
++                    continue;
++                }
+                 do {
+                     const auto index = pos + static_cast<unsigned>(std::countr_zero(mask));
+-                    if (index != begin) out.append(s.data() + begin, index - begin);
+-                    append_json_escape(out, static_cast<unsigned char>(s[index]));
++                    append_sparse_json_escape(out, s.substr(begin, index - begin),
++                                              static_cast<unsigned char>(s[index]));
+                     begin = index + 1;
+                     mask &= mask - 1;
+                 } while (mask);

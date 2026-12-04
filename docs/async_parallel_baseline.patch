@@ -1,0 +1,88 @@
+--- a/include/chlog/chlog.hpp
++++ b/include/chlog/chlog.hpp
+@@ -2415,16 +2415,6 @@
+     // The dual queue releases both tiers before sending one shared space
+     // notification. Standalone ring consumers use pop_batch() above.
+     std::size_t pop_batch_unnotified(std::vector<T>& out, std::size_t max_batch) {
+-        if (had_backlog_) return drain_batch<true>(out, max_batch);
+-        const auto n = drain_batch<false>(out, max_batch);
+-        if (n >= 128) had_backlog_ = true;
+-        return n;
+-    }
+-private:
+-    // A small or intermittently filled ring uses the simple ready-slot loop.
+-    // After a substantial backlog, bridge brief gaps in producer publication.
+-    template <bool bridge_gaps>
+-    std::size_t drain_batch(std::vector<T>& out, std::size_t max_batch) {
+         const auto limit = (std::min)(max_batch, cap_);
+         if (limit > out.max_size() - out.size()) throw std::length_error("chlog: batch too large");
+         // Reserve before releasing any slots, so allocation failure leaves the
+@@ -2433,19 +2423,9 @@
+         auto pos = head_.load(std::memory_order_relaxed);
+         auto offset = index(pos);
+         std::size_t n = 0;
+-        unsigned retries = 128; // Shared by all gaps in this batch.
+         while (n < limit) {
+             auto& c = buffer_[offset];
+-            if (c.seq.load(std::memory_order_acquire) != pos + 1) {
+-                if constexpr (bridge_gaps) {
+-                    if (n >= 2 && retries != 0) {
+-                        --retries;
+-                        std::atomic_signal_fence(std::memory_order_seq_cst);
+-                        continue;
+-                    }
+-                }
+-                break;
+-            }
++            if (c.seq.load(std::memory_order_acquire) != pos + 1) break;
+             auto* obj = std::launder(reinterpret_cast<T*>(c.storage));
+             out.emplace_back(std::move(*obj));
+             std::destroy_at(obj);
+@@ -2454,11 +2434,9 @@
+             ++n;
+             if (++offset == cap_) offset = 0;
+         }
+-        if constexpr (bridge_gaps) had_backlog_ = n > 1;
+         if (n) head_.store(pos, std::memory_order_release);
+         return n;
+     }
+-public:
+     void wait_for_data(std::chrono::milliseconds duration) {
+         if (wait_) wait_->wait_for_data(duration, [&] { return ready(); });
+         else std::this_thread::sleep_for(duration);
+@@ -2535,7 +2513,6 @@
+     std::size_t index_factor_;
+     std::unique_ptr<cell[]> buffer_;
+     alignas(64) std::atomic<std::size_t> head_{0};
+-    bool had_backlog_ = false; // Single-consumer state.
+     alignas(64) std::atomic<std::size_t> tail_{0};
+     queue_wait* wait_;
+ };
+@@ -2602,8 +2579,8 @@
+ // Unit of work for the parallel sink pool. Trivially copyable, so it can be
+ // stored in a ring directly instead of behind std::function.
+ struct sink_task {
+-    struct parallel_job* job;
+-    sink* output;
++    struct parallel_job* job = nullptr;
++    sink* output = nullptr;
+ };
+ 
+ // One record in flight. Tasks keep it alive with an intrusive reference count;
+@@ -2640,6 +2617,7 @@
+         }
+         auto* job = cache_;
+         cache_ = job->next_free;
++        job->next_free = nullptr;
+         return job;
+     }
+     // Called by the worker that completes the record.
+@@ -2650,6 +2628,8 @@
+         // memory for the pool's lifetime and moves the free off the producer.
+         std::string{}.swap(job->event.payload);
+         std::string{}.swap(job->event.name);
++        job->flush_event = false;
++        job->remaining.store(0, std::memory_order_relaxed);
+         auto* head = returns_.load(std::memory_order_relaxed);
+         do {
+             job->next_free = head;

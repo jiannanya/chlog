@@ -74,6 +74,12 @@ view counter sink and `parallel_sinks = false`, a synchronous instance retains
 These figures describe this benchmark configuration.
 Build, sanitizer and package checks are recorded in [validation results](docs/logbench_validation.md).
 
+The [async queue and parallel sink measurements](docs/async_parallel_performance.md)
+compare sustained throughput, burst delivery latency, and contention across producers.
+The [pattern and daily-file measurements](docs/pattern_daily.md) cover compiled patterns,
+single-field string and integer formats, and daily-file throughput and allocations.
+The [round 14 measurements](docs/optimization_round14.md) cover JSON escape density,
+ASCII field padding, large file records and the regression checks across both backends.
 The [round 13 measurements](docs/optimization_round13.md) compare file output,
 thread ID lookup, numeric formatting, JSON escaping and async queues against rounds 11 and 12.
 The [round 12 measurements](docs/optimization_round12.md) cover basic Han padding,
