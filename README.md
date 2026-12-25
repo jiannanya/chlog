@@ -10,7 +10,7 @@
 ## Highlights
 
 - **Sync / async**: toggle via `logger_config::async.enabled`
-- **Fast async wakeups**: bounded MPSC ring buffer + `std::counting_semaphore`
+- **Fast async wakeups** use direct address waits on macOS 14.4+ targets with libc++, a condition variable on other libc++ targets and a binary semaphore elsewhere.
 - **Single-threaded ultra-fast mode**: `logger_config::single_threaded` (not thread-safe; forces async + parallel_sinks off)
 - **Bounded queue + priority dropping**: prefers dropping `trace/debug/info` while keeping `warn+`
 - **Optional {fmt} backend**: define `CHLOG_USE_FMT` to use `{fmt}` for formatting (default: `std::format`)
@@ -72,6 +72,8 @@ allocation diagnostics, including 1,000 and 10,000 synchronous instances and
 view counter sink and `parallel_sinks = false`, a synchronous instance retains
 288 B for chlog and 352 B for spdlog; construction peaks are also 288 B and 352 B.
 These figures describe this benchmark configuration.
+The [formatted backlog benchmark](docs/owned_payloads.md) measures how a prefix
+and suffix affect allocations per message and peak memory in a full async queue.
 Build, sanitizer and package checks are recorded in [validation results](docs/logbench_validation.md).
 
 The [async queue and parallel sink measurements](docs/async_parallel_performance.md)

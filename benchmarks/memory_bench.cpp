@@ -99,7 +99,7 @@ struct sp_sink final : spdlog::sinks::sink {
 };
 struct result {
     std::size_t resident = 0, peak = 0, allocations = 0, allocated_bytes = 0, retained = 0;
-    std::size_t construction_peak = 0;
+    std::size_t construction_peak = 0, drained = 0;
     std::size_t private_bytes = 0, peak_private_bytes = 0, peak_working_set_bytes = 0;
 };
 void process_memory(result& out) {
@@ -129,6 +129,9 @@ result measure(Log log, Drain drain, counter& sink, std::size_t messages) {
     process_memory(out);
     if (sink.block) sink.resume.release();
     drain();
+    // Distinguish storage kept by a drained logger from allocations left
+    // after destruction. The two can differ by the entire async queue.
+    out.drained = allocation::live.load();
     process_memory(out);
     out.peak = allocation::peak.load();
     out.allocations = allocation::count.load() - start_count;
@@ -196,26 +199,34 @@ int main(int argc, char** argv) {
     std::printf("SIZES chlog_logger=%zu chlog_sink=%zu chlog_config=%zu chlog_metrics=%zu spdlog_logger=%zu spdlog_sink=%zu\n",
         sizeof(chlog::logger), sizeof(chlog::sink), sizeof(chlog::logger_config), sizeof(chlog::metrics), sizeof(spdlog::logger), sizeof(spdlog::sinks::sink));
     if (argc != 4) {
-        std::fprintf(stderr, "usage: chlog_bench_memory chlog|spdlog sync_st|sync_mt|async|backlog payload_bytes\n"
+        std::fprintf(stderr, "usage: chlog_bench_memory chlog|spdlog sync_st|sync_mt|async|backlog|backlog_format payload_bytes\n"
                             "       chlog_bench_memory chlog|spdlog objects_st|objects_mt object_count\n"
                             "       chlog_bench_memory chlog|spdlog file_st|file_mt file_count (1..128)\n");
         return 2;
     }
     const std::string_view runner = argv[1], mode = argv[2];
     const bool files = mode == "file_st" || mode == "file_mt";
+    const bool formatted = mode == "backlog_format";
+    const bool backlog = mode == "backlog" || formatted;
     if ((runner != "chlog" && runner != "spdlog") ||
-        (mode != "sync_st" && mode != "sync_mt" && mode != "async" && mode != "backlog" && mode != "objects_st" && mode != "objects_mt" && !files)) return 2;
+        (mode != "sync_st" && mode != "sync_mt" && mode != "async" && !backlog && mode != "objects_st" && mode != "objects_mt" && !files)) return 2;
     const bool multiple = files || mode == "objects_st" || mode == "objects_mt";
     const auto parameter = std::strtoull(argv[3], nullptr, 10);
     if (parameter == 0 || parameter > 65536 || (files && parameter > 128)) return 2;
     const std::size_t objects = multiple ? static_cast<std::size_t>(parameter) : 1;
     const auto bytes = multiple ? 13 : parameter;
-    const bool async = mode == "async" || mode == "backlog";
+    const bool async = mode == "async" || backlog;
     constexpr std::size_t capacity = 65536;
-    const std::size_t messages = multiple ? objects : mode == "backlog" ? capacity + 1 : 10000;
+    const std::size_t messages = multiple ? objects : backlog ? capacity + 1 : 10000;
     const std::string payload(static_cast<std::size_t>(bytes), 'x');
     counter sink;
-    sink.block = mode == "backlog";
+    sink.block = backlog;
+    // Block the consumer after the first record to measure the capacity
+    // of all live messages, including any growth caused by a suffix.
+    const auto log_payload = [&](auto& lg) {
+        if (formatted) lg->info("prefix {} suffix", payload);
+        else lg->info("{}", payload);
+    };
     result out;
     // Input storage and harness synchronization objects precede tracking.
     allocation::enabled.store(true);
@@ -253,7 +264,7 @@ int main(int argc, char** argv) {
         cfg.async.flush_every = std::chrono::milliseconds(0);
         auto lg = std::make_shared<chlog::logger>(std::move(cfg));
         lg->add_sink(std::make_shared<ch_sink>(sink));
-        out = measure([&] { lg->info("{}", payload); }, [&] { lg->shutdown(); }, sink, messages);
+        out = measure([&] { log_payload(lg); }, [&] { lg->shutdown(); }, sink, messages);
         const auto stats = lg->stats();
         if (stats.enqueued != messages || stats.dequeued != messages || stats.dropped != 0) return 1;
     } else {
@@ -264,13 +275,13 @@ int main(int argc, char** argv) {
             pool = std::make_shared<spdlog::details::thread_pool>(capacity, 1);
             lg = std::make_shared<spdlog::async_logger>("memory", output, pool, spdlog::async_overflow_policy::block);
         } else lg = std::make_shared<spdlog::logger>("memory", output);
-        out = measure([&] { lg->info("{}", payload); }, [&] { if (pool) pool.reset(); else lg->flush(); }, sink, messages);
+        out = measure([&] { log_payload(lg); }, [&] { if (pool) pool.reset(); else lg->flush(); }, sink, messages);
     }
     out.retained = allocation::live.load();
     allocation::enabled.store(false);
-    std::printf("MEMORY runner=%s case=%s payload_bytes=%zu calls=%zu resident_bytes=%zu peak_bytes=%zu allocations=%zu allocated_bytes=%zu retained_bytes=%zu processed=%zu private_bytes=%zu peak_private_bytes=%zu peak_working_set_bytes=%zu construction_peak_bytes=%zu objects=%zu\n",
+    std::printf("MEMORY runner=%s case=%s payload_bytes=%zu calls=%zu resident_bytes=%zu peak_bytes=%zu allocations=%zu allocated_bytes=%zu retained_bytes=%zu processed=%zu private_bytes=%zu peak_private_bytes=%zu peak_working_set_bytes=%zu construction_peak_bytes=%zu objects=%zu drained_bytes=%zu\n",
         argv[1], argv[2], payload.size(), messages, out.resident, out.peak, out.allocations,
         out.allocated_bytes, out.retained, sink.processed.load(), out.private_bytes, out.peak_private_bytes, out.peak_working_set_bytes,
-        out.construction_peak, objects);
+        out.construction_peak, objects, out.drained);
     return sink.processed.load() == messages ? 0 : 1;
 }

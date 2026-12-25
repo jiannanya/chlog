@@ -51,6 +51,11 @@
 
 #if defined(__APPLE__)
     #include <sys/time.h>
+    #if defined(_LIBCPP_VERSION) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && \
+        __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 140400 && __has_include(<os/os_sync_wait_on_address.h>)
+        #include <os/os_sync_wait_on_address.h>
+        #define CHLOG_DETAIL_ADDRESS_WAIT 1
+    #endif
 #endif
 
 #if defined(CHLOG_USE_FMT)
@@ -273,7 +278,7 @@ inline int plan_bare_fields(std::string_view text, bare_run* runs, std::size_t m
     return static_cast<int>(count);
 }
 
-template <std::size_t Fields>
+template <std::size_t Fields, bool StringFields = false>
 inline bool plan_bare_arguments(std::string_view text, bare_run* runs) noexcept {
     if constexpr (Fields == 1) {
         if (text.size() > 0xFFFFFFFFu) return false;
@@ -285,8 +290,31 @@ inline bool plan_bare_arguments(std::string_view text, bare_run* runs) noexcept 
         runs[0] = {0, static_cast<std::uint32_t>(pos)};
         runs[1] = {static_cast<std::uint32_t>(pos + 2), static_cast<std::uint32_t>(text.size() - pos - 2)};
         return true;
+    } else if constexpr (Fields >= 3 && Fields <= bare_max_fields) {
+        if (text.size() > 0xFFFFFFFFu) return false;
+        if (!StringFields && text.size() <= 16)
+            return plan_bare_fields(text, runs, Fields + 1) == static_cast<int>(Fields);
+        constexpr std::size_t scan = StringFields ? 4 : 3;
+        std::size_t begin = 0;
+        auto tail = text;
+        for (std::size_t field = 0; field < Fields; ++field) {
+            std::size_t pos = 0;
+            // Short separators and an immediately adjacent field need no
+            // word scan. This also declines nearby format specs cheaply.
+            while (pos < scan && pos < tail.size() && tail[pos] != '{' && tail[pos] != '}') ++pos;
+            if (pos == scan) pos += first_brace(tail.substr(pos));
+            if (tail.size() - pos < 2 || tail[pos] != '{' || tail[pos + 1] != '}') return false;
+            runs[field] = {static_cast<std::uint32_t>(begin), static_cast<std::uint32_t>(pos)};
+            begin += pos + 2;
+            tail.remove_prefix(pos + 2);
+        }
+        if (!has_no_braces(tail)) return false;
+        runs[Fields] = {static_cast<std::uint32_t>(begin), static_cast<std::uint32_t>(tail.size())};
+        return true;
+    } else if constexpr (Fields <= bare_max_fields) {
+        return plan_bare_fields(text, runs, Fields + 1) == static_cast<int>(Fields);
     } else {
-        return plan_bare_fields(text, runs, (std::min)(Fields, bare_max_fields) + 1) == static_cast<int>(Fields);
+        return false;
     }
 }
 
@@ -378,7 +406,7 @@ inline void emit_bare_fields_impl(Output& out, const char* text, const bare_run*
     append_literal(out, text, runs[sizeof...(Args)]);
 }
 
-// Emits a plan produced by plan_bare_fields() for arguments already checked with
+// Emits a plan produced by plan_bare_arguments() for arguments already checked with
 // bare_arguments_valid(). Declining and rendering are separate steps so a caller
 // can decide before it takes any per-record bookkeeping (a log_guard must be
 // entered exactly once per accepted record).
@@ -430,6 +458,49 @@ inline std::string_view short_integer_message(char (&buffer)[96], std::string_vi
     return {buffer, static_cast<std::size_t>(end - buffer) + runs[1].size};
 }
 
+// With only string arguments the parsed plan gives the exact rendered
+// length. Reserve once for both the owning and the borrowed-message paths.
+template <class Output, class... Args>
+inline void emit_string_fields(Output& out, std::string_view text, const bare_run* runs, const Args&... args) {
+    constexpr bool owned = std::is_same_v<Output, std::string>;
+    const auto limit = [&] {
+        if constexpr (owned) return out.max_size();
+        else return static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+    }();
+    const auto start = out.size();
+    auto size = start;
+    const auto add = [&](std::size_t n) {
+        if (n > limit - size) throw std::length_error("chlog: rendered record too large");
+        size += n;
+    };
+    add(text.size() - 2 * sizeof...(Args));
+    (add(args.size()), ...);
+    const auto length = size - start;
+    char* dest;
+    if constexpr (owned) {
+        // Avoid zero-filling long strings immediately before copying them.
+        if (length > 2048) {
+            out.reserve(size);
+            emit_bare_fields(out, text.data(), runs, args...);
+            return;
+        }
+        out.resize(size);
+        dest = out.data() + start;
+    } else dest = out.reserve_tail(length);
+
+    const auto* literal = runs;
+    const auto copy = [&](std::string_view value) {
+        copy_bytes(dest, text.data() + literal->begin, literal->size);
+        dest += literal->size;
+        ++literal;
+        copy_bytes(dest, value.data(), value.size());
+        dest += value.size();
+    };
+    (copy(args), ...);
+    copy_bytes(dest, text.data() + literal->begin, literal->size);
+    if constexpr (!owned) out.commit_tail(length);
+}
+
 template <class Output, class... Args>
 inline bool format_bare_fields(Output& out, std::string_view text, const Args&... args) {
     constexpr auto max_runs = (std::min)(sizeof...(Args), bare_max_fields) + 1;
@@ -442,6 +513,11 @@ inline bool format_bare_fields(Output& out, std::string_view text, const Args&..
             out.append(short_integer_message(storage, text, runs, args...));
             return true;
         }
+    }
+    if constexpr (std::is_same_v<Output, std::string> && sizeof...(Args) > 1 &&
+                  (plain_string_argument<Args> && ...)) {
+        emit_string_fields(out, text, runs, args...);
+        return true;
     }
     emit_bare_fields(out, text.data(), runs, args...);
     return true;
@@ -551,23 +627,89 @@ inline bool plan_padded_field(std::string_view text, std::string_view value, std
     return true;
 }
 
+// Single-byte delimiters need no variable-length append.
+template <class Output>
+inline void append_string_literal(Output& out, const char* text, std::size_t size) {
+    if constexpr (std::is_same_v<Output, std::string>) {
+        if (size == 1) out.push_back(*text);
+        else if (size) out.append(text, size);
+    } else buffer_append(out, text, size);
+}
+
 template <class Output>
 inline void emit_padded_string(Output& out, std::string_view text, std::string_view value,
                                const padded_string_plan& plan) {
-    buffer_append(out, text.data(), plan.prefix);
+    append_string_literal(out, text.data(), plan.prefix);
     append_padding(out, plan.left, plan.fill);
     if (!value.empty()) buffer_append(out, value.data(), value.size());
     append_padding(out, plan.right, plan.fill);
-    buffer_append(out, text.data() + plan.suffix, text.size() - plan.suffix);
+    append_string_literal(out, text.data() + plan.suffix, text.size() - plan.suffix);
+}
+
+template <class Output>
+inline bool format_padded_string_at(Output& out, std::string_view text, std::string_view value, std::size_t begin) {
+    padded_string_plan plan;
+    if (!padding_candidate(value)) return false;
+    if (begin == text.size() || text[begin] != '{' || !plan_padded_field(text, value, begin, plan)) return false;
+    if constexpr (std::is_same_v<Output, std::string>) {
+        const auto padding = static_cast<std::size_t>(plan.left) + plan.right;
+        // A wide field or pad can force a second allocation for
+        // the suffix. Reserve once when either is substantial.
+        if (padding > 16 || value.size() >= 16)
+            out.reserve(out.size() + (text.size() - plan.suffix) + plan.prefix + value.size() + padding);
+    }
+    emit_padded_string(out, text, value, plan);
+    return true;
 }
 
 template <class Output>
 inline bool format_padded_string(Output& out, std::string_view text, std::string_view value) {
-    padded_string_plan plan;
-    if (!padding_candidate(value)) return false;
-    const auto begin = text.find_first_of("{}");
-    if (begin == text.npos || text[begin] != '{' || !plan_padded_field(text, value, begin, plan)) return false;
-    emit_padded_string(out, text, value, plan);
+    return format_padded_string_at(out, text, value, first_brace(text));
+}
+
+inline bool format_owned_string(std::string& out, std::string_view text, std::string_view value) {
+    out.clear();
+    // A leading field followed by a single byte needs no literal scan.
+    if (text.size() == 3 && text.starts_with("{}")) {
+        if (text.back() == '{' || text.back() == '}') return false;
+        out.append(value);
+        out.push_back(text.back());
+        return true;
+    }
+    // A short prefix fits inline. With no suffix, appending the
+    // value is the only operation that can grow the string.
+    if (text.size() <= 16 && text.ends_with("{}")) {
+        const auto prefix = text.size() - 2;
+        if (!has_no_braces(text.substr(0, prefix))) return false;
+        out.assign(text.data(), prefix);
+        out.append(value);
+        return true;
+    }
+    // Check a single opening delimiter before doing a full scan.
+    const auto prefix = text.size() > 1 && text[0] != '}' && text[0] != '{' && text[1] == '{'
+        ? std::size_t{1} : first_brace(text);
+    if (text.size() - prefix < 2 || text[prefix] != '{') return false;
+    if (text[prefix + 1] != '}')
+        return format_padded_string_at(out, text, value, prefix);
+    if (!has_no_braces(text.substr(prefix + 2))) return false;
+    const auto suffix = text.size() - prefix - 2;
+    if (text.size() - 2 > out.max_size() || value.size() > out.max_size() - (text.size() - 2))
+        throw std::length_error("chlog: rendered record too large");
+    const auto size = prefix + value.size() + suffix;
+    // For short records one assignment avoids three string appends.
+    // Copy larger values directly into the final allocation.
+    if (size <= 64) {
+        char storage[64];
+        copy_bytes(storage, text.data(), prefix);
+        copy_bytes(storage + prefix, value.data(), value.size());
+        copy_bytes(storage + prefix + value.size(), text.data() + prefix + 2, suffix);
+        out.assign(storage, size);
+    } else {
+        out.reserve(size);
+        append_string_literal(out, text.data(), prefix);
+        out.append(value);
+        append_string_literal(out, text.data() + prefix + 2, suffix);
+    }
     return true;
 }
 
@@ -583,12 +725,12 @@ inline void format_payload_to(std::string& out, format_string<Args...> fmt, Args
         const auto text = format_view<>(fmt);
         if (has_no_braces(text)) { out.assign(text); return; }
     }
-    if constexpr (bare_field_arguments<Args...>) {
+    if constexpr (plain_string_argument<Args...>) {
+        if (format_owned_string(out, format_view<Args...>(fmt), std::string_view(args)...)) return;
+    } else if constexpr (bare_field_arguments<Args...>) {
         out.clear();
         if (format_bare_fields(out, format_view<Args...>(fmt), args...)) return;
     }
-    if constexpr (plain_string_argument<Args...>)
-        if (format_padded_string(out, format_view<Args...>(fmt), std::string_view(args)...)) return;
 #if defined(CHLOG_USE_FMT)
     out = fmt::format(fmt, std::forward<Args>(args)...);
 #else
@@ -604,12 +746,12 @@ inline void vformat_payload_to(std::string& out, std::string_view fmt, Args&&...
     if constexpr (sizeof...(Args) == 0) {
         if (has_no_braces(fmt)) { out.assign(fmt); return; }
     }
-    if constexpr (bare_field_arguments<Args...>) {
+    if constexpr (plain_string_argument<Args...>) {
+        if (format_owned_string(out, fmt, std::string_view(args)...)) return;
+    } else if constexpr (bare_field_arguments<Args...>) {
         out.clear();
         if (format_bare_fields(out, fmt, args...)) return;
     }
-    if constexpr (plain_string_argument<Args...>)
-        if (format_padded_string(out, fmt, std::string_view(args)...)) return;
 #if defined(CHLOG_USE_FMT)
     out = fmt::vformat(fmt::string_view(fmt.data(), fmt.size()), fmt::make_format_args(args...));
 #else
@@ -664,6 +806,11 @@ inline constexpr int level_weight(level lv) noexcept {
     return 0;
 }
 
+namespace detail {
+inline constexpr char sink_pattern[] = "[{date} {time}.{ms}][{lvl}][{name}] {msg}";
+inline constexpr char logger_pattern[] = "[{date} {time}.{ms}][{lvl}][tid={tid}][{name}] {msg}";
+} // namespace detail
+
 struct logger_config {
     std::string name = "default";
     chlog::level level = chlog::level::info;
@@ -676,7 +823,7 @@ struct logger_config {
 
     // Pattern tokens: {ts} {date} {time} {ms} {lvl} {tid} {name} {msg} {file} {line} {func}
     // Special pattern: {json} outputs a structured JSON line.
-    std::string pattern = "[{date} {time}.{ms}][{lvl}][tid={tid}][{name}] {msg}";
+    std::string pattern = detail::logger_pattern;
 
     // Metadata capture controls.
     // These are performance-critical in tight loops. If your pattern is "{msg}" and your sinks
@@ -736,17 +883,22 @@ struct log_event_view {
 namespace detail {
 // The logger name is immutable and owned by logger. Queue only its capture flag;
 // materialize the public owning log_event on the consumer thread.
-struct queued_event {
+struct queued_payload {
     std::chrono::system_clock::time_point ts{};
     std::thread::id tid{};
     std::string payload;
     std::uint64_t seq{};
     std::source_location loc{};
+};
+struct queued_event : queued_payload {
     level lvl{};
     bool capture_name = false;
     queued_event() = default;
     queued_event(log_event&& e, bool named) noexcept
-        : ts(e.ts), tid(e.tid), payload(std::move(e.payload)), seq(e.seq), loc(e.loc), lvl(e.lvl), capture_name(named) {}
+        : queued_payload{e.ts, e.tid, std::move(e.payload), e.seq, e.loc}, lvl(e.lvl), capture_name(named) {}
+    queued_event(queued_payload&& data, std::size_t tag) noexcept
+        : queued_payload(std::move(data)), lvl(static_cast<level>(static_cast<int>(tag >> 2))),
+          capture_name((tag & 2) != 0) {}
 };
 } // namespace detail
 
@@ -850,12 +1002,6 @@ public:
         return block;
     }
     void put(char* block, std::size_t size) noexcept {
-        // Outliers are released immediately: a one-off megabyte record must not
-        // become this thread's permanent footprint.
-        if (size > block_retain_limit) {
-            ::operator delete[](block);
-            return;
-        }
         if (count_ == slots) {
             // Full. Keep the larger of the smallest resident block and the
             // incoming one instead of always dropping the newcomer: a record
@@ -917,7 +1063,8 @@ __declspec(noinline)
 __attribute__((noinline))
 #endif
 inline void recycle_block(char* block, std::size_t size) noexcept {
-    if (local_blocks_alive()) local_blocks().put(block, size);
+    // Oversized blocks never enter the cache or initialize its TLS.
+    if (size <= block_retain_limit && local_blocks_alive()) local_blocks().put(block, size);
     else ::operator delete[](block);
 }
 
@@ -975,7 +1122,8 @@ private:
         // digit in {seq} is enough. The headroom matters only when allocating.
         // A grow from a thread_local destructor can run after the list is gone,
         // in which case this allocates as it did before the free list existed.
-        char* block = local_blocks_alive() ? local_blocks().take(required, reused) : nullptr;
+        char* block = required <= block_retain_limit && local_blocks_alive()
+            ? local_blocks().take(required, reused) : nullptr;
         if (block) {
             if (size_) copy_bytes(block, data_, size_);
             heap_.reset(block);
@@ -1150,22 +1298,17 @@ public:
             used_ = used + size + 1;
             return;
         }
-        if (payload.size() > block_retain_limit) {
-            if (payload.size() >= buffer_capacity_) {
-                write_large_line(prefix, payload);
-                return;
-            }
-            if (buffer_size_ == buffer_capacity_) {
-                // The configured buffer can drain but no longer grows.
-                write(prefix.data(), prefix.size());
-                write_line(payload);
-                return;
-            }
+        if (payload.size() > block_retain_limit && payload.size() >= buffer_capacity_) {
+            write_large_line(prefix, payload);
+            return;
         }
-        // Assemble ordinary lines before a drain or any growth of the file
-        // buffer. An allocation failure must never leave a partial prefix.
-        line.append(payload);
-        write_line(line.view());
+        if (size > text_buffer::inline_capacity && buffer_size_ == buffer_capacity_) {
+            // A full-sized buffer can drain but cannot allocate again.
+            write(prefix.data(), prefix.size());
+            write_line(payload);
+            return;
+        }
+        write_split_slow(line);
     }
     void flush() {
         check();
@@ -1199,6 +1342,29 @@ private:
     void write_line_slow(std::string_view line) {
         write(line.data(), line.size());
         write("\n", 1);
+    }
+    void write_split_slow(file_line& line) {
+        const auto prefix = line.view();
+        const auto payload = line.payload_tail;
+        const auto size = prefix.size() + payload.size();
+        const auto used = used_;
+        if (size < buffer_capacity_ - used) {
+            // The complete record fits after initial allocation or growth.
+            // Allocate before writing either span so failure leaves no prefix.
+            const auto capacity = !buffer_ && size < 4096
+                ? (std::min)(buffer_capacity_, std::size_t{4096}) : buffer_capacity_;
+            auto storage = std::unique_ptr<char[]>(new char[capacity]);
+            if (used) std::memcpy(storage.get(), buffer_.get(), used);
+            buffer_ = std::move(storage);
+            buffer_size_ = capacity;
+            write(prefix.data(), prefix.size());
+            write_line(payload);
+            return;
+        }
+        // A drain can still require an allocation. Assemble before writing
+        // any prefix to a buffer that could grow.
+        line.append(payload);
+        write_line(line.view());
     }
     void write_large_line(std::string_view prefix, std::string_view payload) {
         // Reserve space for the newline before emitting any part of the record.
@@ -1363,22 +1529,34 @@ inline void append_number(Output& out, T value) {
     out.append(buf, static_cast<std::size_t>(result.ptr - buf));
 }
 
-inline bool has_zero_byte(std::uint64_t word) noexcept {
-    return ((word - 0x0101010101010101ULL) & ~word & 0x8080808080808080ULL) != 0;
+template <class Word>
+inline bool has_zero_byte(Word word) noexcept {
+    constexpr auto ones = (std::numeric_limits<Word>::max)() / 255;
+    return ((word - ones) & ~word & (ones * 128)) != 0;
 }
 
-inline bool json_special_word(std::uint64_t word) noexcept {
+template <class Word>
+inline bool json_special_word(Word word) noexcept {
     // Evaluate all classifications together; logical short-circuit branches
     // cost more on the common all-plain path.
-    return static_cast<unsigned>(has_zero_byte(word & 0xE0E0E0E0E0E0E0E0ULL)) |
-           static_cast<unsigned>(has_zero_byte(word ^ 0x2222222222222222ULL)) |
-           static_cast<unsigned>(has_zero_byte(word ^ 0x5C5C5C5C5C5C5C5CULL));
+    constexpr auto ones = (std::numeric_limits<Word>::max)() / 255;
+    return static_cast<unsigned>(has_zero_byte(word & (ones * 0xe0))) |
+           static_cast<unsigned>(has_zero_byte(word ^ (ones * 0x22))) |
+           static_cast<unsigned>(has_zero_byte(word ^ (ones * 0x5c)));
 }
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)
 inline uint8x16_t json_escape_flags(const char* ptr) noexcept {
     const auto bytes = vld1q_u8(reinterpret_cast<const unsigned char*>(ptr));
     return vorrq_u8(vcltq_u8(bytes, vdupq_n_u8(32)),
         vorrq_u8(vceqq_u8(bytes, vdupq_n_u8('"')), vceqq_u8(bytes, vdupq_n_u8('\\'))));
+}
+#elif defined(CHLOG_DETAIL_JSON_SSE2)
+inline __m128i json_escape_flags(const char* ptr) noexcept {
+    // Saturating subtraction detects controls without treating UTF-8 as signed.
+    const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr));
+    const auto controls = _mm_cmpeq_epi8(_mm_subs_epu8(bytes, _mm_set1_epi8(31)), _mm_setzero_si128());
+    return _mm_or_si128(controls, _mm_or_si128(_mm_cmpeq_epi8(bytes, _mm_set1_epi8('"')),
+                                              _mm_cmpeq_epi8(bytes, _mm_set1_epi8('\\'))));
 }
 #endif
 inline std::size_t scan_json_plain(std::string_view s, std::size_t pos) noexcept {
@@ -1423,6 +1601,47 @@ inline std::size_t scan_json_plain(std::string_view s, std::size_t pos) noexcept
         if (!json_special_word(word)) pos += 8;
     }
     return pos;
+}
+
+template <class Word>
+inline bool json_plain_ends(std::string_view text) noexcept {
+    constexpr auto width = sizeof(Word);
+    Word first, last;
+    std::memcpy(&first, text.data(), width);
+    std::memcpy(&last, text.data() + (text.size() - width), width);
+    return !(static_cast<unsigned>(json_special_word(first)) |
+             static_cast<unsigned>(json_special_word(last)));
+}
+
+inline constexpr std::size_t short_json_field_size = 32;
+
+inline bool json_plain_short(std::string_view text) noexcept {
+    if (text.size() > short_json_field_size) return false;
+    // At most two overlapping blocks cover the complete field.
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)
+    if (text.size() >= 16) {
+        const auto first = json_escape_flags(text.data());
+        const auto last = json_escape_flags(text.data() + (text.size() - 16));
+        return vmaxvq_u8(vorrq_u8(first, last)) == 0;
+    }
+#elif defined(CHLOG_DETAIL_JSON_SSE2)
+    if (text.size() >= 16) {
+        const auto first = json_escape_flags(text.data());
+        const auto last = json_escape_flags(text.data() + (text.size() - 16));
+        return _mm_movemask_epi8(_mm_or_si128(first, last)) == 0;
+    }
+#else
+    if (text.size() >= 16) {
+        const auto first = json_plain_ends<std::uint64_t>(text.substr(0, 16));
+        const auto last = json_plain_ends<std::uint64_t>(text.substr(text.size() - 16));
+        return (static_cast<unsigned>(first) & static_cast<unsigned>(last)) != 0;
+    }
+#endif
+    if (text.size() >= 8) return json_plain_ends<std::uint64_t>(text);
+    if (text.size() >= 4) return json_plain_ends<std::uint32_t>(text);
+    for (unsigned char c : text)
+        if (c < 0x20 || c == '"' || c == '\\') return false;
+    return true;
 }
 
 template <class Output>
@@ -1508,6 +1727,7 @@ inline void append_dense_json_block(Output& out, std::string_view s, std::size_t
     }
     out.append(block, static_cast<std::size_t>(dest - block));
 }
+
 #endif
 
 template <class Output>
@@ -1523,15 +1743,8 @@ inline void append_json_escaped(Output& out, std::string_view s) {
         while (s.size() - pos >= 64) {
             const auto* data = s.data() + pos;
 #if defined(CHLOG_DETAIL_JSON_SSE2)
-            // Saturating subtraction classifies bytes <= 31 without treating
-            // the high bytes of UTF-8 as signed control characters.
-            const auto flags = [](const char* src) {
-                const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
-                const auto controls = _mm_cmpeq_epi8(_mm_subs_epu8(bytes, _mm_set1_epi8(31)), _mm_setzero_si128());
-                return _mm_or_si128(controls, _mm_or_si128(_mm_cmpeq_epi8(bytes, _mm_set1_epi8('"')),
-                                                          _mm_cmpeq_epi8(bytes, _mm_set1_epi8('\\'))));
-            };
-            const auto a = flags(data), b = flags(data + 16), c = flags(data + 32), d = flags(data + 48);
+            const auto a = json_escape_flags(data), b = json_escape_flags(data + 16);
+            const auto c = json_escape_flags(data + 32), d = json_escape_flags(data + 48);
             if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(a, b), _mm_or_si128(c, d)))) {
                 auto mask = static_cast<std::uint64_t>(_mm_movemask_epi8(a)) |
                            (static_cast<std::uint64_t>(_mm_movemask_epi8(b)) << 16) |
@@ -1569,6 +1782,7 @@ inline void append_json_escaped(Output& out, std::string_view s) {
             pos += 64;
         }
     }
+
 #endif
     while (pos < s.size()) {
         // Advance over plain words, then locate the exact escaped byte below.
@@ -1620,57 +1834,77 @@ struct thread_id_cache {
     struct entry {
         std::thread::id id{};
         std::string text;
-        bool valid = false;
-        unsigned char home = 0, next = 0;
     };
     std::array<entry, capacity> slots{};
-    // Only displaced entries are linked. Zero means no link; other values
-    // encode the slot index plus one, including slot zero.
-    std::array<unsigned char, capacity> displaced{};
-    std::size_t used = 0;
+    // Indices plus one, with zero ending the chain. Every occupied
+    // slot belongs to exactly one bucket, even after replacement.
+    // Byte-sized links leave room for more buckets than slots without
+    // increasing the per-thread footprint.
+    static constexpr std::size_t buckets = 112;
+    std::array<unsigned char, buckets> heads{};
+    std::array<unsigned char, capacity> next{};
+    unsigned char used = 0, victim = 0, tick = 0;
+    static constexpr unsigned window = 8;
+    static_assert(std::has_single_bit(capacity) && capacity <= UINT8_MAX && window <= capacity);
 
-    entry& resolve(std::thread::id tid, std::size_t home) {
-        for (auto link = displaced[home]; link; link = slots[link - 1].next)
-            if (slots[link - 1].id == tid) return slots[link - 1];
+    static std::size_t bucket(std::thread::id tid) noexcept {
+        const auto hash = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(tid));
+        const auto mixed = (hash * 0x9e3779b97f4a7c15ULL) >> 32;
+        return static_cast<std::size_t>((mixed * buckets) >> 32);
+    }
 
+    entry& insert(std::thread::id tid, std::size_t home) {
         auto text = thread_id_string(tid);
-        auto i = home;
-        if (used < capacity) {
-            while (slots[i].valid) i = (i + 1) & (capacity - 1);
-            ++used;
-        } else if (slots[i].home != home) {
-            // Replacing a displaced entry in its physical slot must also
-            // remove it from the chain for its previous hash.
-            auto* link = &displaced[slots[i].home];
-            while (*link != i + 1) link = &slots[*link - 1].next;
-            *link = slots[i].next;
+        std::size_t i = used;
+        if (used < capacity) ++used;
+        else {
+            // Recycle a small rotating window. A scan longer than the
+            // cache does not displace every entry on every pass, while
+            // a change of active IDs eventually reaches all slots.
+            i = victim;
+            victim = (victim + 1) & (capacity - 1);
+            if (++tick == window) {
+                tick = 0;
+                victim = (victim + capacity - (window - 1)) & (capacity - 1);
+            }
+            auto* link = &heads[bucket(slots[i].id)];
+            while (*link != i + 1) link = &next[*link - 1];
+            *link = next[i];
         }
         auto& slot = slots[i];
         slot.text = std::move(text);
         slot.id = tid;
-        slot.valid = true;
-        slot.home = static_cast<unsigned char>(home);
-        if (i != home) {
-            slot.next = displaced[home];
-            displaced[home] = static_cast<unsigned char>(i + 1);
-        }
+        next[i] = heads[home];
+        heads[home] = static_cast<unsigned char>(i + 1);
         return slot;
     }
 };
 } // namespace detail
 
 inline const std::string& cached_thread_id(std::thread::id tid) {
-    thread_local detail::thread_id_cache::entry* recent = nullptr;
-    if (recent && recent->id == tid) return recent->text;
-    thread_local detail::thread_id_cache cache;
-    auto hash = static_cast<std::uint64_t>(std::hash<std::thread::id>{}(tid));
-    hash ^= hash >> 33;
-    hash *= 0xff51afd7ed558ccdULL;
-    hash ^= hash >> 33;
-    const auto home = static_cast<std::size_t>(hash & (cache.capacity - 1));
-    auto& slot = cache.slots[home];
-    recent = slot.valid && slot.id == tid ? &slot : &cache.resolve(tid, home);
-    return recent->text;
+    // A repeated ID needs neither hashing nor the TLS initialization guard.
+    struct local_cache {
+        detail::thread_id_cache::entry* recent = nullptr;
+        detail::thread_id_cache* cache = nullptr;
+    };
+    thread_local local_cache local;
+    if (local.recent) [[likely]] {
+        if (local.recent->id == tid) [[likely]] return local.recent->text;
+    } else {
+        thread_local detail::thread_id_cache owned;
+        local.cache = &owned;
+    }
+    auto& cache = *local.cache;
+    const auto home = cache.bucket(tid);
+    for (auto link = cache.heads[home]; link; link = cache.next[link - 1]) {
+        auto& slot = cache.slots[link - 1];
+        if (slot.id == tid) {
+            local.recent = &slot;
+            return slot.text;
+        }
+    }
+    local.recent = &cache.insert(tid, home);
+    return local.recent->text;
 }
 
 inline std::string json_escape(std::string_view s) {
@@ -1681,6 +1915,32 @@ inline std::string json_escape(std::string_view s) {
 }
 
 namespace detail {
+template <class Output, std::size_t N>
+inline void append_json_field(Output& out, std::string_view text, const char (&suffix)[N]) {
+    if constexpr (has_reserve_tail<Output> || std::is_same_v<Output, std::string>) {
+        // The short unescaped fields can share their reservation with the
+        // next key. The general encoder handles all lengths and escapes.
+        if (json_plain_short(text)) {
+            const auto size = text.size() + N - 1;
+            const auto copy_field = [&](char* dest) {
+                copy_bytes(dest, text.data(), text.size());
+                std::memcpy(dest + text.size(), suffix, N - 1);
+            };
+            if constexpr (has_reserve_tail<Output>) {
+                copy_field(out.reserve_tail(size));
+                out.commit_tail(size);
+            } else {
+                char field[short_json_field_size + N - 1];
+                copy_field(field);
+                out.append(field, size);
+            }
+            return;
+        }
+    }
+    append_json_escaped(out, text);
+    out.append(suffix, N - 1);
+}
+
 template <class Event, class Output>
 inline void render_json_to(const Event& e, Output& out) {
     if constexpr (std::is_same_v<Output, std::string>)
@@ -1692,20 +1952,15 @@ inline void render_json_to(const Event& e, Output& out) {
     out += "\",\"lvl\":\"";
     out += level_name(e.lvl);
     out += "\",\"tid\":\"";
-    append_json_escaped(out, cached_thread_id(e.tid));
-    out += "\",\"name\":\"";
-    append_json_escaped(out, e.name);
-    out += "\",\"seq\":";
+    append_json_field(out, cached_thread_id(e.tid), "\",\"name\":\"");
+    append_json_field(out, e.name, "\",\"seq\":");
     append_number(out, e.seq);
     out += ",\"file\":\"";
-    append_json_escaped(out, e.loc.file_name());
-    out += "\",\"line\":";
+    append_json_field(out, e.loc.file_name(), "\",\"line\":");
     append_number(out, e.loc.line());
     out += ",\"func\":\"";
-    append_json_escaped(out, e.loc.function_name());
-    out += "\",\"msg\":\"";
-    append_json_escaped(out, e.payload);
-    out += "\"}";
+    append_json_field(out, e.loc.function_name(), "\",\"msg\":\"");
+    append_json_field(out, e.payload, "\"}");
 }
 template <class Event>
 inline std::string render_json(const Event& e) {
@@ -1716,8 +1971,87 @@ inline std::string render_json(const Event& e) {
 
 // The two built-in defaults have fixed structure. Rendering them directly
 // needs neither a per-sink compiled allocation nor shared snapshot ownership.
+// Precompute the level and its delimiters once for each built-in layout.
+// Include a final entry for unrecognized level values.
+template <bool ThreadId>
+inline std::string_view default_level_field(level lv) noexcept {
+    static constexpr auto fields = [] {
+        struct field { char text[16]{}; unsigned char size = 0; };
+        std::array<field, static_cast<unsigned>(level::off) + 2> result{};
+        for (unsigned i = 0; i < result.size(); ++i) {
+            auto& part = result[i];
+            const auto append = [&](std::string_view s) {
+                for (char c : s) part.text[part.size++] = c;
+            };
+            append("][");
+            append(level_name(static_cast<level>(i)));
+            append("][");
+            if constexpr (ThreadId) append("tid=");
+        }
+        return result;
+    }();
+    const auto& item = fields[(std::min)(static_cast<std::size_t>(lv), fields.size() - 1)];
+    return {item.text, item.size};
+}
+
+template <bool ThreadId, class Event>
+inline void write_default_prefix(char* dest, const Event& e, std::string_view field, std::string_view tid) {
+    dest[0] = '[';
+    std::memcpy(dest + 1, cached_timestamp(e.ts), 23);
+    // Only "][OFF][" without a thread ID is shorter than eight bytes.
+    if (ThreadId || field.size() >= 8) copy_ends<8>(dest + 24, field.data(), field.size());
+    else copy_ends<4>(dest + 24, field.data(), field.size());
+    dest += 24 + field.size();
+    if constexpr (ThreadId) {
+        copy_bytes(dest, tid.data(), tid.size());
+        dest += tid.size();
+        std::memcpy(dest, "][", 2);
+        dest += 2;
+    }
+    copy_bytes(dest, e.name.data(), e.name.size());
+    std::memcpy(dest + e.name.size(), "] ", 2);
+}
+
 template <bool ThreadId, class Event, class Output>
 inline void render_default_to(const Event& e, Output& out) {
+    if constexpr (std::is_same_v<Output, text_buffer> || std::is_same_v<Output, file_line> ||
+                  std::is_same_v<Output, std::string>) {
+        const auto field = default_level_field<ThreadId>(e.lvl);
+        std::string_view tid;
+        if constexpr (ThreadId) tid = cached_thread_id(e.tid);
+        // The first 24 bytes precede the level field. The name ends with "] ".
+        const auto fixed = 26 + (ThreadId ? 2 : 0) + field.size() + tid.size();
+        const auto name_size = e.name.size();
+        constexpr auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+        if (name_size > limit - fixed) throw std::length_error("chlog: rendered record too large");
+        const auto prefix = fixed + name_size;
+        if constexpr (std::is_same_v<Output, file_line>) {
+            write_default_prefix<ThreadId>(out.reserve_tail(prefix), e, field, tid);
+            out.commit_tail(prefix);
+            append_final_payload(out, e.payload);
+            return;
+        } else if constexpr (std::is_same_v<Output, text_buffer>) {
+            if (e.payload.size() > limit - prefix) throw std::length_error("chlog: rendered record too large");
+            const auto size = prefix + e.payload.size();
+            auto* dest = out.reserve_tail(size);
+            write_default_prefix<ThreadId>(dest, e, field, tid);
+            copy_bytes(dest + prefix, e.payload.data(), e.payload.size());
+            out.commit_tail(size);
+            return;
+        } else {
+            char storage[128];
+            if (prefix <= sizeof(storage)) {
+                write_default_prefix<ThreadId>(storage, e, field, tid);
+                if (e.payload.size() > out.max_size() - prefix ||
+                    out.size() > out.max_size() - prefix - e.payload.size())
+                    throw std::length_error("chlog: rendered record too large");
+                out.reserve(out.size() + prefix + e.payload.size());
+                out.append(storage, prefix);
+                out += e.payload;
+                return;
+            }
+        }
+    }
     if constexpr (std::is_same_v<Output, std::string>)
         out.reserve(out.size() + e.payload.size() + e.name.size() + 80);
     out.push_back('[');
@@ -1736,74 +2070,193 @@ inline void render_default_to(const Event& e, Output& out) {
 
 class compiled_pattern {
     enum class token { literal, ts, date, time, ms, lvl, tid, name, msg, file, line, func };
-    struct field { std::string_view text; token kind; unsigned hint; };
-    // Only inspect a field name and its closing brace. An unknown opening
-    // brace stays literal, including when it precedes a recognized field.
+    struct field { token kind; unsigned char length, hint; };
+    // Match through the closing brace. A date/time pair is also a single
+    // timestamp, so try the longer spelling first.
     static field match_field(std::string_view tail) noexcept {
-        static constexpr field fields[] = {
-            {"date} {time}.{ms}", token::ts, 23}, {"date}", token::date, 10},
-            {"file}", token::file, 32}, {"func}", token::func, 32},
-            {"lvl}", token::lvl, 8}, {"line}", token::line, 10},
-            {"msg}", token::msg, 0}, {"ms}", token::ms, 3},
-            {"name}", token::name, 0},
-            {"ts}", token::ts, 23}, {"tid}", token::tid, 32}, {"time}", token::time, 8}
+        if (tail.empty()) return {};
+        field result{};
+        const auto match = [&](std::string_view spelling, token kind, unsigned char hint) {
+            if (!tail.starts_with(spelling)) return false;
+            result = {kind, static_cast<unsigned char>(spelling.size()), hint};
+            return true;
         };
-        for (const auto& f : fields)
-            if (tail.starts_with(f.text)) return f;
-        return {{}, token::literal, 0};
+        switch (tail.front()) {
+            case 'd':
+                if (!match("date} {time}.{ms}", token::ts, 23)) match("date}", token::date, 10);
+                break;
+            case 'f':
+                if (!match("file}", token::file, 32)) match("func}", token::func, 32);
+                break;
+            case 'l':
+                if (!match("lvl}", token::lvl, 8)) match("line}", token::line, 10);
+                break;
+            case 'm':
+                if (!match("msg}", token::msg, 0)) match("ms}", token::ms, 3);
+                break;
+            case 'n': match("name}", token::name, 0); break;
+            case 't':
+                if (!match("ts}", token::ts, 23) && !match("tid}", token::tid, 32)) match("time}", token::time, 8);
+                break;
+        }
+        return result;
     }
-    struct part { token kind; std::size_t begin; std::size_t size; };
+    struct part { token kind; std::uint32_t size; std::size_t begin; };
     std::string pattern_;
     std::vector<part> parts_;
     // Compile the owning renderer's reservation once. Fields omitted from the
     // pattern can be arbitrarily large without affecting the result.
     std::uint32_t fixed_hint_ = 0;
     std::uint8_t messages_ = 0, names_ = 0;
-    bool needs_calendar_ = false;
+    // Layouts before fields have no descriptors. For interpolated strings
+    // fixed_hint_ stores the offset of the first opening brace.
+    enum class layout : unsigned char { literal, message, json, single_message, single_name,
+                                        message_pair, name_message, fields, calendar };
+    layout layout_ = layout::literal;
     unsigned char timestamp_prefix_parts_ = 0;
 
-    // Store a literal on the field before it. Only a leading literal needs
-    // a part of its own.
-    void add_literal(std::size_t begin, std::size_t size) {
-        if (parts_.empty()) parts_.push_back({token::literal, begin, size});
-        else {
-            parts_.back().begin = begin;
-            parts_.back().size = size;
-        }
-    }
 public:
     explicit compiled_pattern(std::string pattern) : pattern_(std::move(pattern)) {
-        if (pattern_ == "{msg}" || pattern_ == "{json}") return;
+        if (pattern_.empty()) return;
+        if (pattern_ == "{msg}") { layout_ = layout::message; return; }
+        if (pattern_ == "{json}") { layout_ = layout::json; return; }
+        const auto first = pattern_.front() == '{' ? 0 : pattern_.find('{');
+        if (first != std::string::npos) compile(first);
+    }
+
+private:
+    // Only the last opening brace before a closing brace can start a
+    // recognized field. Skip earlier unknown openings as a single literal.
+    std::size_t skip_unknown(std::size_t pos) const noexcept {
+        const auto close = pattern_.find('}', pos + 1);
+        if (close == std::string::npos) return std::string::npos;
+        const auto last = pattern_.rfind('{', close - 1);
+        return last == pos ? pattern_.find('{', close + 1) : last;
+    }
+
+    // Most separators are a few bytes. Use the library search for longer runs.
+    std::size_t next_open(std::size_t from) const noexcept {
+        for (unsigned i = 0; i < 4; ++i) {
+            if (from == pattern_.size()) return std::string::npos;
+            if (pattern_[from] == '{') return from;
+            ++from;
+        }
+        return pattern_.find('{', from);
+    }
+    // A single field, optionally preceded by a literal or followed by a
+    // terminal field, fits directly into one or two final descriptors.
+    void compile(std::size_t pos) {
+        const std::string_view text = pattern_;
+        auto first = match_field(text.substr(pos + 1));
+        while (first.kind == token::literal) {
+            pos = skip_unknown(pos);
+            if (pos == std::string::npos) return;
+            first = match_field(text.substr(pos + 1));
+        }
+        const auto end = pos + 1 + first.length;
+        const auto size = pattern_.size();
+        const auto next = next_open(end);
+        if (size <= UINT32_MAX && next == std::string::npos) {
+            // A lone string field needs just its kind and prefix length.
+            if (first.kind == token::msg || first.kind == token::name) {
+                fixed_hint_ = static_cast<std::uint32_t>(pos);
+                layout_ = first.kind == token::msg ? layout::single_message : layout::single_name;
+                return;
+            }
+            const part item{first.kind, static_cast<std::uint32_t>(size - end), end};
+            if (pos) parts_ = {{token::literal, static_cast<std::uint32_t>(pos), 0}, item};
+            else parts_ = {item};
+            set_hints(size - (end - pos) + first.hint, 0, 0);
+            layout_ = calendar_field(first.kind) ? layout::calendar : layout::fields;
+            return;
+        }
+        // A terminal message fixes the end of the separator. The
+        // first offset is sufficient for both fields, even with a prefix.
+        if (size <= UINT32_MAX && size - next == sizeof("{msg}") - 1 &&
+            (first.kind == token::name || first.kind == token::msg) && text.substr(next) == "{msg}") {
+            fixed_hint_ = static_cast<std::uint32_t>(pos);
+            layout_ = first.kind == token::name ? layout::name_message : layout::message_pair;
+            return;
+        }
+        // A terminal token such as {name} fits in six bytes. Longer
+        // sequences, including a combined timestamp, use the general parser.
+        if (size <= UINT32_MAX && !pos && size - next <= 6) {
+            const auto second = match_field(text.substr(next + 1));
+            if (second.kind != token::literal && next + 1 + second.length == size) {
+                parts_ = {{first.kind, static_cast<std::uint32_t>(next - end), end}, {second.kind, 0, 0}};
+                set_hints(next - end + first.hint + second.hint,
+                          (first.kind == token::msg) + (second.kind == token::msg),
+                          (first.kind == token::name) + (second.kind == token::name));
+                layout_ = calendar_field(first.kind) || calendar_field(second.kind) ? layout::calendar : layout::fields;
+                return;
+            }
+        }
+        compile_many(pos, first, next);
+    }
+
+    static bool calendar_field(token t) noexcept { return t == token::date || t == token::time; }
+
+    void compile_many(std::size_t pos, field matched, std::size_t next) {
+        // Stage common patterns on the stack. The final snapshot needs
+        // only one exactly sized allocation, even with unknown braces.
+        layout_ = layout::fields;
+        part local[12];
+        std::size_t count = 0;
+        part* last = nullptr;
+        const auto push = [&](token kind) {
+            if (count < std::size(local)) {
+                last = &local[count++];
+                *last = {kind, 0, 0};
+            } else {
+                if (parts_.empty()) {
+                    // Spill at the same capacities as doubling from two
+                    // fields, or three when there is a leading literal.
+                    parts_.reserve(local[0].kind == token::literal ? 2 * count : std::bit_ceil(count));
+                    parts_.assign(local, local + count);
+                }
+                last = &parts_.emplace_back(part{kind, 0, 0});
+            }
+        };
+        // A field carries the literal span following it. Only leading
+        // literals and spans over UINT32_MAX need a separate descriptor.
+        const auto add_literal = [&](std::size_t begin, std::size_t size) {
+            if (!last) push(token::literal);
+            while (size > UINT32_MAX) {
+                last->begin = begin;
+                last->size = UINT32_MAX;
+                begin += UINT32_MAX;
+                size -= UINT32_MAX;
+                push(token::literal);
+            }
+            last->begin = begin;
+            last->size = static_cast<std::uint32_t>(size);
+        };
         std::size_t fixed = pattern_.size(), messages = 0, names = 0, literal = 0;
-        auto pos = pattern_.find('{');
-        while (pos != std::string::npos) {
-            const auto matched = match_field(std::string_view(pattern_).substr(pos + 1));
-            if (matched.kind == token::literal) {
-                // Only the last opening brace before a closing brace can
-                // start a known field. Skip earlier unknown openings together.
-                const auto close = pattern_.find('}', pos + 1);
-                if (close == std::string::npos) break;
-                const auto last_open = pattern_.rfind('{', close - 1);
-                pos = last_open == pos ? pattern_.find('{', close + 1) : last_open;
-                continue;
-            }
-            const auto after = pos + 1 + matched.text.size();
-            const auto next = pattern_.find('{', after);
-            if (parts_.empty()) {
-                const std::size_t slots = 1 + (pos != 0) + (next != std::string::npos);
-                parts_.reserve(slots);
-            }
+        for (;;) {
+            const auto after = pos + 1 + matched.length;
             if (pos > literal) add_literal(literal, pos - literal);
-            parts_.push_back({matched.kind, 0, 0});
-            fixed = fixed - (1 + matched.text.size()) + matched.hint;
+            push(matched.kind);
+            fixed = fixed - (1 + matched.length) + matched.hint;
             messages += matched.kind == token::msg;
             names += matched.kind == token::name;
-            needs_calendar_ |= matched.kind == token::date || matched.kind == token::time;
+            if (calendar_field(matched.kind)) layout_ = layout::calendar;
             literal = after;
+            if (next == std::string::npos) break;
             pos = next;
+            while (pos != std::string::npos) {
+                matched = match_field(std::string_view(pattern_).substr(pos + 1));
+                if (matched.kind != token::literal) break;
+                pos = skip_unknown(pos);
+            }
+            if (pos == std::string::npos) break;
+            next = next_open(pos + 1 + matched.length);
         }
-        if (parts_.empty()) return; // The entire pattern is literal.
         if (literal < pattern_.size()) add_literal(literal, pattern_.size() - literal);
+        if (parts_.empty()) parts_.assign(local, local + count);
+        set_hints(fixed, messages, names);
+    }
+
+    void set_hints(std::size_t fixed, std::size_t messages, std::size_t names) noexcept {
         // These are allocation hints only. Saturation for extreme patterns
         // keeps the compiled object compact; normal appends still grow as needed.
         fixed_hint_ = static_cast<std::uint32_t>((std::min<std::size_t>)(fixed, UINT32_MAX));
@@ -1816,23 +2269,51 @@ public:
             timestamp_prefix_parts_ = static_cast<unsigned char>(first + 1);
     }
 
-    template <class Event, class Output>
-    void render_to(const Event& e, Output& out) const {
-        if (parts_.empty()) {
-            if (pattern_ == "{msg}") out += e.payload;
-            else if (pattern_ == "{json}") render_json_to(e, out);
-            else out += pattern_;
+    template <bool Pair, class Event, class Output>
+    void render_strings(const Event& e, Output& out) const {
+        const bool message = layout_ == (Pair ? layout::message_pair : layout::single_message);
+        const auto prefix = static_cast<std::size_t>(fixed_hint_);
+        const auto width = message ? sizeof("{msg}") - 1 : sizeof("{name}") - 1;
+        constexpr auto tail = Pair ? sizeof("{msg}") - 1 : 0;
+        // A moved-from pattern can have empty storage and stale hints.
+        if (prefix > pattern_.size() || width + tail > pattern_.size() - prefix) return;
+        const auto suffix = prefix + width;
+        const auto size = pattern_.size() - suffix - tail;
+        // An owning field may itself be the destination. Refer to the string
+        // object across reserve and prefix appends because its data can move.
+        const auto& value = message ? e.payload : e.name;
+        if constexpr (std::is_same_v<Output, std::string>)
+            out.reserve(out.size() + prefix + value.size() + size + (Pair ? e.payload.size() : 0));
+        if (prefix) out.append(pattern_.data(), prefix);
+        if (!Pair && message && !size) {
+            append_final_payload(out, value);
             return;
         }
+        out += value;
+        if (size) out.append(pattern_.data() + suffix, size);
+        if constexpr (Pair) append_final_payload(out, e.payload);
+    }
+
+public:
+    template <class Event, class Output>
+    void render_to(const Event& e, Output& out) const {
+        if (layout_ < layout::message_pair) {
+            if (layout_ == layout::literal) out += pattern_;
+            else if (layout_ == layout::message) append_final_payload(out, e.payload);
+            else if (layout_ == layout::json) render_json_to(e, out);
+            else render_strings<false>(e, out);
+            return;
+        }
+        if (layout_ < layout::fields) return render_strings<true>(e, out);
         if constexpr (std::is_same_v<Output, std::string>)
             out.reserve(out.size() + fixed_hint_ + messages_ * e.payload.size() + names_ * e.name.size());
-        const auto* calendar = needs_calendar_ ? cached_time(e.ts).timestamp.data() : nullptr;
+        const auto* calendar = layout_ == layout::calendar ? cached_time(e.ts).timestamp.data() : nullptr;
         auto first = parts_.begin();
         if constexpr (std::is_same_v<Output, file_line>) {
-            if (timestamp_prefix_parts_) {
+            if (timestamp_prefix_parts_ && !parts_.empty()) {
                 const auto& ts = parts_[timestamp_prefix_parts_ - 1];
                 const auto leading = timestamp_prefix_parts_ == 2 ? parts_[0].size : 0;
-                const auto size = leading + 23 + ts.size;
+                const auto size = std::size_t{23} + leading + ts.size;
                 const auto* stamp = cached_timestamp(e.ts);
                 auto* dest = out.reserve_tail(size);
                 copy_bytes(dest, pattern_.data(), leading);
@@ -1891,8 +2372,8 @@ public:
         std::lock_guard<detail::compact_mutex> lock(pattern_mutex_);
         const auto kind = pat == "{msg}" ? pattern_kind::message
                         : pat == "{json}" ? pattern_kind::json
-                        : pat == "[{date} {time}.{ms}][{lvl}][{name}] {msg}" ? pattern_kind::default_pattern
-                        : pat == "[{date} {time}.{ms}][{lvl}][tid={tid}][{name}] {msg}" ? pattern_kind::logger_pattern
+                        : pat == detail::sink_pattern ? pattern_kind::default_pattern
+                        : pat == detail::logger_pattern ? pattern_kind::logger_pattern
                         : pattern_kind::compiled;
         auto compiled = kind == pattern_kind::compiled
             ? std::make_shared<const detail::compiled_pattern>(pat) : nullptr;
@@ -1915,7 +2396,7 @@ public:
     virtual void flush() {}
 
 protected:
-    std::string pattern_ = "[{date} {time}.{ms}][{lvl}][{name}] {msg}";
+    std::string pattern_ = detail::sink_pattern;
     std::atomic<level> level_{level::trace};
     bool thread_safe_ = true;
 
@@ -2254,6 +2735,8 @@ private:
 };
 
 // =========================== Bounded MPSC Queues ===========================
+template <class T> class dual_queue;
+
 namespace detail {
 inline constexpr bool is_pow2(std::size_t x) noexcept { return x != 0 && ((x & (x - 1)) == 0); }
 inline constexpr std::size_t round_up_pow2(std::size_t x) {
@@ -2270,7 +2753,7 @@ inline constexpr std::size_t round_up_pow2(std::size_t x) {
 // optimizer. It deliberately uses no CPU-specific instruction and no inline
 // assembly: a target that provides a "pause"/"yield" hint is not required, and
 // every architecture compiles the same code. Correctness never depends on the
-// hint - the semaphore handshake below covers every sleep transition - so the
+// hint - the queue handshake below covers every sleep transition - so the
 // spin phase is a latency optimization only.
 inline void spin_backoff(unsigned iteration) noexcept {
     if (iteration < 32u) std::atomic_signal_fence(std::memory_order_seq_cst);
@@ -2308,11 +2791,31 @@ inline constexpr auto queue_check_order = std::memory_order_acquire;
 #endif
 
 struct queue_wait {
+#if defined(CHLOG_DETAIL_ADDRESS_WAIT)
+    // macOS can park directly on a naturally aligned 32-bit word. Checking
+    // the expected value and parking are atomic with respect to a wake.
+    std::atomic<std::uint32_t> sleeping{0};
+    static_assert(sizeof(sleeping) == 4 && decltype(sleeping)::is_always_lock_free);
+#else
     std::atomic<bool> sleeping{false};
+#endif
+#if defined(_LIBCPP_VERSION)
+    static constexpr unsigned spin_limit = 768;
+    std::atomic<bool> stop{false};
+    #if !defined(CHLOG_DETAIL_ADDRESS_WAIT)
+    // Timed semaphore waits in libc++ poll with increasing sleeps.
+    std::condition_variable data;
+    std::mutex park_mutex;
+    #endif
+    std::atomic<std::size_t> space_waiters{0};
+    std::atomic<std::size_t> space_epoch{0};
+#else
     std::binary_semaphore sem_not_empty{0};
     std::atomic<bool> stop{false};
     alignas(64) std::atomic<std::size_t> space_epoch{0};
     std::atomic<std::size_t> space_waiters{0};
+    static constexpr unsigned spin_limit = 32;
+#endif
 
     void notify_data() noexcept {
 #if defined(__aarch64__)
@@ -2320,26 +2823,66 @@ struct queue_wait {
         // arm, the subsequent SC readiness (or stop) check sees publication.
         if (!sleeping.load(std::memory_order_seq_cst)) return;
 #endif
-        if (sleeping.exchange(false, std::memory_order_acq_rel)) sem_not_empty.release();
+        if (!sleeping.exchange(false, std::memory_order_acq_rel)) return;
+#if defined(CHLOG_DETAIL_ADDRESS_WAIT)
+        os_sync_wake_by_address_any(&sleeping, sizeof(sleeping), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+#elif defined(_LIBCPP_VERSION)
+        // Only the publisher that disarmed a sleeper takes the mutex.
+        // If the consumer has checked the predicate but not yet parked,
+        // wait for it to release the mutex. Signal with the mutex unlocked.
+        { std::lock_guard<std::mutex> lock(park_mutex); }
+        data.notify_one();
+#else
+        sem_not_empty.release();
+#endif
     }
     void notify_space() noexcept {
+#if defined(__aarch64__)
+        // The SC free-slot (or stop) store precedes this load. If the load
+        // misses a new waiter, its SC retry sees the release. Avoid writing
+        // the epoch on every batch when no producer has to block.
+        if (!space_waiters.load(std::memory_order_seq_cst)) return;
+        space_epoch.fetch_add(1, std::memory_order_seq_cst);
+        space_epoch.notify_all();
+#else
         space_epoch.fetch_add(1, std::memory_order_seq_cst);
         if (space_waiters.load(std::memory_order_seq_cst)) space_epoch.notify_all();
+#endif
     }
     template <class Ready>
     void wait_for_data(std::chrono::milliseconds duration, Ready ready) {
-        // Briefly bridge gaps between active producers before parking the
-        // consumer. The bounded pause ends quickly when the logger is idle;
-        // the semaphore handshake below still handles every sleep transition.
-        for (unsigned retry = 0; retry < 32 && duration.count() > 0; ++retry) {
+        // Bridge short gaps between adjacent calls. Direct waits lack
+        // the timed semaphore's internal polling phase.
+        for (unsigned retry = 0; retry < spin_limit && duration.count() > 0; ++retry) {
             if (ready() || stop.load(std::memory_order_acquire)) return;
-            spin_backoff(retry);
+            std::atomic_signal_fence(std::memory_order_seq_cst);
         }
+#if defined(_LIBCPP_VERSION) && !defined(CHLOG_DETAIL_ADDRESS_WAIT)
+        std::unique_lock<std::mutex> lock(park_mutex);
+#endif
 #if defined(__aarch64__)
         sleeping.store(true, std::memory_order_seq_cst);
 #else
         sleeping.exchange(true, std::memory_order_acq_rel);
 #endif
+#if defined(CHLOG_DETAIL_ADDRESS_WAIT)
+        if (duration.count() > 0 && !ready() && !stop.load(queue_check_order)) {
+            using namespace std::chrono;
+            constexpr auto limit = duration_cast<milliseconds>(nanoseconds::max());
+            const auto ns = duration_cast<nanoseconds>((std::min)(duration, limit));
+            // A timeout or interruption just returns to the queue predicate.
+            os_sync_wait_on_address_with_timeout(&sleeping, 1, sizeof(sleeping), OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                                OS_CLOCK_MACH_ABSOLUTE_TIME, static_cast<std::uint64_t>(ns.count()));
+        }
+        sleeping.store(false, std::memory_order_release);
+#elif defined(_LIBCPP_VERSION)
+        if (!ready() && !stop.load(queue_check_order)) {
+            data.wait_for(lock, duration, [&] { return !sleeping.load(std::memory_order_acquire); });
+        }
+        // A timed-out wait owns no permit. A late notification can at
+        // most recheck the predicate of the next wait.
+        sleeping.store(false, std::memory_order_release);
+#else
         if (ready() || stop.load(queue_check_order)) {
             // A producer may already own a pending release. Consume it before
             // arming another wait, so the binary semaphore never overflows.
@@ -2349,6 +2892,7 @@ struct queue_wait {
         if (!sem_not_empty.try_acquire_for(duration)) {
             if (!sleeping.exchange(false, std::memory_order_acq_rel)) sem_not_empty.acquire();
         }
+#endif
     }
     void signal_stop() noexcept {
         stop.store(true, queue_publish_order);
@@ -2357,9 +2901,29 @@ struct queue_wait {
     }
 };
 
+#ifdef CHLOG_DETAIL_ADDRESS_WAIT
+#undef CHLOG_DETAIL_ADDRESS_WAIT
+#endif
+
 template <class T>
 class mpsc_ring {
-    static_assert(std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_assignable_v<T>);
+    // A free slot needs its exact producer ticket. A published slot only
+    // needs a ready bit: the sole consumer released its previous occupant,
+    // so atomic coherence excludes an old publication. Use the rest of the
+    // word for the event level and name flag on 64-bit systems. The logger
+    // already reserves the top bit of its admission counter for shutdown.
+    static constexpr bool packed = std::is_same_v<T, queued_event> &&
+        std::numeric_limits<std::size_t>::digits >= 64 && std::numeric_limits<unsigned>::digits <= 32;
+    using stored_type = std::conditional_t<packed, queued_payload, T>;
+    static constexpr std::size_t ticket(std::size_t pos) noexcept {
+        if constexpr (packed) return pos << 1;
+        else return pos;
+    }
+    static bool published(std::size_t seq, std::size_t pos) noexcept {
+        if constexpr (packed) return (seq & 1) != 0;
+        else return seq == pos + 1;
+    }
+    static_assert(std::is_nothrow_move_constructible_v<T>);
 public:
     mpsc_ring(std::size_t cap, queue_wait* wait)
         : cap_(std::max<std::size_t>(2, cap)), index_shift_(std::countr_zero(cap_)),
@@ -2368,25 +2932,40 @@ public:
         if (cap_ > static_cast<std::size_t>((std::numeric_limits<std::intptr_t>::max)()) / sizeof(cell))
             throw std::length_error("chlog: queue capacity too large");
         buffer_.reset(new cell[cap_]);
-        for (std::size_t i = 0; i < cap_; ++i) buffer_[i].seq.store(i, std::memory_order_relaxed);
+        for (std::size_t i = 0; i < cap_; ++i) buffer_[i].seq.store(ticket(i), std::memory_order_relaxed);
     }
     ~mpsc_ring() {
-        T item;
-        while (try_pop(item)) {}
+        if (!buffer_) return;
+        // Destruction is exclusive. Destroy remaining objects in place
+        // without rebuilding events or publishing free slots.
+        auto pos = head_.load(std::memory_order_relaxed);
+        const auto end = tail_.load(std::memory_order_relaxed);
+        for (; pos != end; ++pos) {
+            auto& c = buffer_[index(pos)];
+            std::destroy_at(std::launder(reinterpret_cast<stored_type*>(c.storage)));
+        }
     }
     mpsc_ring(const mpsc_ring&) = delete;
     mpsc_ring& operator=(const mpsc_ring&) = delete;
 
-    bool try_push(T&& value) {
+    bool try_push(T&& value) { return try_publish<false>(std::move(value)); }
+    bool push_blocking(T&& value) {
+        if (try_push(std::move(value))) return true;
+        return wait_for_space(std::move(value));
+    }
+private:
+    // Only a registered space waiter needs the SC retry on AArch64.
+    // Ordinary reservations acquire the slot without ordering unrelated stores.
+    template <bool waiting>
+    bool try_publish(T&& value) {
         if (wait_ && wait_->stop.load(std::memory_order_acquire)) return false;
         std::size_t pos = tail_.load(std::memory_order_relaxed);
         cell* c;
         unsigned conflicts = 0;
         for (;;) {
             c = &buffer_[index(pos)];
-            const auto seq = c->seq.load(std::memory_order_acquire);
-            const auto diff = static_cast<std::intptr_t>(seq - pos);
-            if (diff == 0) {
+            const auto seq = c->seq.load(waiting ? queue_check_order : std::memory_order_acquire);
+            if (seq == ticket(pos)) {
                 if (tail_.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) break;
                 // A producer that repeatedly loses its reservation lets another
                 // runnable thread progress before contending for the tail again.
@@ -2394,19 +2973,29 @@ public:
                     std::this_thread::yield();
                     conflicts = 0;
                 }
-            } else if (diff < 0) return false;
-            else pos = tail_.load(std::memory_order_relaxed);
+            } else {
+                // A published tag carries no ticket. Recheck the tail to
+                // distinguish a full queue from losing a race to a producer.
+                if constexpr (packed) {
+                    const auto next = tail_.load(std::memory_order_relaxed);
+                    if (next == pos) return false;
+                    pos = next;
+                } else {
+                    if (static_cast<std::intptr_t>(seq - pos) < 0) return false;
+                    pos = tail_.load(std::memory_order_relaxed);
+                }
+            }
         }
-        std::construct_at(reinterpret_cast<T*>(c->storage), std::move(value));
-        c->seq.store(pos + 1, queue_publish_order);
+        std::construct_at(reinterpret_cast<stored_type*>(c->storage), std::move(value));
+        if constexpr (packed) {
+            const auto tag = (static_cast<std::size_t>(value.lvl) << 2) | (value.capture_name ? 3u : 1u);
+            c->seq.store(tag, queue_publish_order);
+        } else c->seq.store(pos + 1, queue_publish_order);
         if (wait_) wait_->notify_data();
         return true;
     }
 
-    bool push_blocking(T&& value) {
-        if (try_push(std::move(value))) return true;
-        return wait_for_space(std::move(value));
-    }
+public:
     std::size_t pop_batch(std::vector<T>& out, std::size_t max_batch) {
         const auto n = pop_batch_unnotified(out, max_batch);
         if (n && wait_) wait_->notify_space();
@@ -2436,7 +3025,8 @@ private:
         unsigned retries = 128; // Shared by all gaps in this batch.
         while (n < limit) {
             auto& c = buffer_[offset];
-            if (c.seq.load(std::memory_order_acquire) != pos + 1) {
+            const auto seq = c.seq.load(std::memory_order_acquire);
+            if (!published(seq, pos)) {
                 if constexpr (bridge_gaps) {
                     if (n >= 2 && retries != 0) {
                         --retries;
@@ -2446,10 +3036,11 @@ private:
                 }
                 break;
             }
-            auto* obj = std::launder(reinterpret_cast<T*>(c.storage));
-            out.emplace_back(std::move(*obj));
+            auto* obj = std::launder(reinterpret_cast<stored_type*>(c.storage));
+            if constexpr (packed) out.emplace_back(std::move(*obj), seq);
+            else out.emplace_back(std::move(*obj));
             std::destroy_at(obj);
-            c.seq.store(pos + cap_, std::memory_order_release);
+            c.seq.store(ticket(pos + cap_), queue_publish_order);
             ++pos;
             ++n;
             if (++offset == cap_) offset = 0;
@@ -2464,6 +3055,9 @@ public:
         else std::this_thread::sleep_for(duration);
     }
     void signal_stop() { if (wait_) wait_->signal_stop(); }
+    // After joining the only consumer and all publishers, only the positions
+    // and capacity are observable through logger statistics.
+    void release_drained_storage() noexcept { buffer_.reset(); }
     std::size_t size_relaxed() const noexcept {
         const auto head = head_.load(std::memory_order_relaxed);
         return (std::min)(cap_, tail_.load(std::memory_order_relaxed) - head);
@@ -2473,7 +3067,7 @@ public:
     std::size_t head() const noexcept { return head_.load(std::memory_order_acquire); }
     bool ready() const noexcept {
         const auto pos = head_.load(std::memory_order_relaxed);
-        return buffer_[index(pos)].seq.load(queue_check_order) == pos + 1;
+        return published(buffer_[index(pos)].seq.load(queue_check_order), pos);
     }
 private:
     bool wait_for_space(T&& value) {
@@ -2490,15 +3084,15 @@ private:
             return true;
         }
         // Join before sampling the epoch. In SC order, either the consumer
-        // observes this waiter and notifies, or our epoch load observes its
-        // publication and the retry sees the released slot / stop flag.
+        // observes this waiter and notifies, or the retry observes the
+        // released slot / stop flag, directly or via the epoch publication.
         // The usual non-full producer path never touches the waiter count.
         wait_->space_waiters.fetch_add(1, std::memory_order_seq_cst);
         bool accepted = false;
         for (;;) {
             const auto epoch = wait_->space_epoch.load(std::memory_order_seq_cst);
-            if ((accepted = try_push(std::move(value)))) break;
-            if (wait_->stop.load(std::memory_order_acquire)) break;
+            if ((accepted = try_publish<true>(std::move(value)))) break;
+            if (wait_->stop.load(queue_check_order)) break;
             wait_->space_epoch.wait(epoch, std::memory_order_acquire);
         }
         wait_->space_waiters.fetch_sub(1, std::memory_order_seq_cst);
@@ -2507,7 +3101,7 @@ private:
 
     struct cell {
         std::atomic<std::size_t> seq{0};
-        alignas(T) unsigned char storage[sizeof(T)];
+        alignas(stored_type) unsigned char storage[sizeof(stored_type)];
     };
     std::size_t index(std::size_t pos) const noexcept {
         if (index_factor_ == 1) return pos & index_mask_;
@@ -2517,27 +3111,19 @@ private:
             return (((pos >> index_shift_) % 3) << index_shift_) | (pos & index_mask_);
         return pos % cap_;
     }
-    bool try_pop(T& out) {
-        // One consumer owns head; no CAS is needed here.
-        const auto pos = head_.load(std::memory_order_relaxed);
-        auto& c = buffer_[index(pos)];
-        if (c.seq.load(std::memory_order_acquire) != pos + 1) return false;
-        auto* obj = std::launder(reinterpret_cast<T*>(c.storage));
-        out = std::move(*obj);
-        std::destroy_at(obj);
-        c.seq.store(pos + cap_, std::memory_order_release);
-        head_.store(pos + 1, std::memory_order_release);
-        return true;
-    }
     std::size_t cap_;
     int index_shift_;
     std::size_t index_mask_;
     std::size_t index_factor_;
     std::unique_ptr<cell[]> buffer_;
+    queue_wait* wait_;
+    alignas(64) std::atomic<std::size_t> tail_{0};
     alignas(64) std::atomic<std::size_t> head_{0};
     bool had_backlog_ = false; // Single-consumer state.
-    alignas(64) std::atomic<std::size_t> tail_{0};
-    queue_wait* wait_;
+    // Keep weighted scheduling next to the consumer head. Putting it next
+    // to the wake flag invalidates the producers' cache line on every batch.
+    friend class chlog::dual_queue<T>;
+    bool low_first_ = false;
 };
 } // namespace detail
 
@@ -2563,8 +3149,8 @@ public:
             // by an earlier tier must still wake blocked producers.
             ~notify_released() { if (count) wait.notify_space(); }
         } notify{wait_, n};
-        if (max_batch == 1 && low_first_) n += lo_.pop_batch_unnotified(out, 1);
-        low_first_ = !low_first_;
+        if (max_batch == 1 && hi_->low_first_) n += lo_.pop_batch_unnotified(out, 1);
+        hi_->low_first_ = !hi_->low_first_;
         if (n < max_batch) n += hi_->pop_batch_unnotified(out, std::max<std::size_t>(1, max_batch - max_batch / 4) - n);
         if (n < max_batch) n += lo_.pop_batch_unnotified(out, max_batch - n);
         if (n < max_batch) n += hi_->pop_batch_unnotified(out, max_batch - n);
@@ -2579,12 +3165,16 @@ public:
     positions tails() const noexcept { return {hi_ ? hi_->tail() : 0, lo_.tail()}; }
     positions heads() const noexcept { return {hi_ ? hi_->head() : 0, lo_.head()}; }
 private:
+    friend class logger;
+    void release_drained_storage() noexcept {
+        lo_.release_drained_storage();
+        if (hi_) hi_->release_drained_storage();
+    }
     static std::size_t high_capacity(std::size_t total) { return std::max<std::size_t>(2, total / 4); }
     detail::mpsc_ring<T>& ring(int weight) { return hi_ && weight >= 3 ? *hi_ : lo_; }
-    detail::queue_wait wait_;
+    alignas(64) detail::queue_wait wait_;
     std::unique_ptr<detail::mpsc_ring<T>> hi_;
     detail::mpsc_ring<T> lo_;
-    bool low_first_ = false;
 };
 
 // =========================== Parallel Sink Dispatch ===========================
@@ -2611,14 +3201,15 @@ struct sink_task {
 struct parallel_job {
     log_event event;
     std::atomic<std::size_t> remaining{0};
-    bool flush_event = false;
-    parallel_job* next_free = nullptr;
+    // Only the last completing worker links a job back onto the free list.
+    union {
+        parallel_job* next_free = nullptr;
+        bool flush_event;
+    };
 };
 
-// Chunked job recycling for the parallel pool. Chunks are held until the
-// owning pool is destroyed, so a handed-out job
-// pointer stays valid for the pool's lifetime; the number of live jobs is
-// bounded by the high-water mark of records in flight, not by the record count.
+// Chunks stay alive until the pool stops and every worker has joined.
+// Storage grows with the high-water mark of records in flight.
 //
 // The free list is deliberately split so that no lock is shared between the
 // logging threads and the workers:
@@ -2642,6 +3233,12 @@ public:
         cache_ = job->next_free;
         return job;
     }
+    // Called only after all workers and submitters have finished.
+    void release_storage() noexcept {
+        cache_ = nullptr;
+        returns_.store(nullptr, std::memory_order_relaxed);
+        decltype(chunks_){}.swap(chunks_);
+    }
     // Called by the worker that completes the record.
     void retire(parallel_job* job) noexcept {
         // Payload and name are not retained: the next record move-assigns a
@@ -2660,11 +3257,12 @@ private:
     void grow() {
         constexpr std::size_t chunk = 32;
         std::unique_ptr<parallel_job[]> block(new parallel_job[chunk]);
-        for (std::size_t i = 0; i < chunk; ++i) {
-            block[i].next_free = cache_;
-            cache_ = &block[i];
-        }
+        auto* jobs = block.get();
         chunks_.push_back(std::move(block));
+        for (std::size_t i = 0; i < chunk; ++i) {
+            jobs[i].next_free = cache_;
+            cache_ = &jobs[i];
+        }
     }
     mutable spin_mutex mutex_;
     parallel_job* cache_ = nullptr;
@@ -2683,15 +3281,13 @@ inline constexpr std::size_t sink_batch_max = 64;
 //
 // The ring itself is guarded by a spin lock: a push is a couple of index updates
 // and a task copy, so a contending producer must not pay a kernel park and wakeup.
-// Real waiting (queue full, or nothing to do) uses the condition variables, which
-// is why they are `condition_variable_any` - they accept the spin lock, and only
-// the genuinely idle paths ever reach them. A consumer also polls briefly before
-// parking, and a push only signals a consumer that actually parked, so a busy
-// pipeline stays entirely inside the producer and worker threads.
+// Blocked producers wait on space_. Idle workers register under the lock,
+// then park on a semaphore so a wake can be handed off after unlocking.
+// Each permit removes exactly one registration, including during shutdown.
 class task_queue {
 public:
     explicit task_queue(std::size_t capacity)
-        : capacity_((std::max)(std::size_t{1}, capacity)), buffer_(capacity_) {}
+        : capacity_((std::max)(std::size_t{1}, capacity)), buffer_(new sink_task[capacity_]) {}
     task_queue(const task_queue&) = delete;
     task_queue& operator=(const task_queue&) = delete;
 
@@ -2714,10 +3310,13 @@ public:
             }
             pending_ += chunk;
             hint_.store(true, std::memory_order_relaxed);
-            const bool wake = parked_ != 0;
+            // Workers take up to sink_batch_max tasks. Request one worker
+            // for each new batch, including the first task in an empty ring.
+            const bool wake = parked_ != 0 && (pending_ - 1) % sink_batch_max < chunk;
+            if (wake) --parked_;
             lock.unlock();
             pushed += chunk;
-            if (wake) data_.notify_all();
+            if (wake) data_.release();
         }
         return pushed;
     }
@@ -2726,7 +3325,7 @@ public:
     // as active until the caller reports them with finish_batch() or the next
     // pop_batch()'s completed argument. Use exactly one completion path per batch.
     std::size_t pop_batch(sink_task* out, std::size_t max, std::size_t completed = 0) {
-        for (unsigned retry = 0; retry < 32; ++retry) {
+        for (unsigned retry = 0; retry < 128; ++retry) {
             if (completed || hint_.load(std::memory_order_relaxed)) {
                 std::unique_lock<spin_mutex> lock(mutex_);
                 // Retire the previous batch and take the next under one lock.
@@ -2735,18 +3334,21 @@ public:
                 active_ -= completed;
                 completed = 0;
                 const auto n = drain(out, max);
-                if (active_ == 0 && pending_ == 0 && idle_waiters_ != 0) idle_.notify_all();
+                notify_idle();
                 const bool wake = n != 0 && space_waiters_ != 0;
                 lock.unlock();
                 if (wake) space_.notify_all();
                 if (n) return n;
             }
-            spin_backoff(retry);
+            std::atomic_signal_fence(std::memory_order_seq_cst);
         }
         std::unique_lock<spin_mutex> lock(mutex_);
-        ++parked_;
-        data_.wait(lock, [&] { return pending_ != 0 || stopped_; });
-        --parked_;
+        while (!pending_ && !stopped_) {
+            ++parked_;
+            lock.unlock();
+            data_.acquire();
+            lock.lock();
+        }
         const auto n = drain(out, max);
         const bool wake = n != 0 && space_waiters_ != 0;
         lock.unlock();
@@ -2757,27 +3359,32 @@ public:
     void finish_batch(std::size_t count) {
         std::unique_lock<spin_mutex> lock(mutex_);
         active_ -= count;
-        if (active_ == 0 && pending_ == 0 && idle_waiters_ != 0) idle_.notify_all();
+        notify_idle();
     }
     // Flush barrier: blocks until no task is queued and none is being processed.
     // A record that is still being submitted counts as concurrent with the
     // barrier, matching the documented flush contract.
     void wait_idle() {
-        std::unique_lock<spin_mutex> lock(mutex_);
-        ++idle_waiters_;
-        idle_.wait(lock, [&] { return pending_ == 0 && active_ == 0; });
-        --idle_waiters_;
-    }
-    void stop() {
         {
             std::lock_guard<spin_mutex> lock(mutex_);
+            if (!pending_ && !active_) return;
+            idle_requested_.store(true, std::memory_order_relaxed);
+        }
+        idle_requested_.wait(true, std::memory_order_acquire);
+    }
+    void stop() {
+        std::size_t parked;
+        {
+            std::lock_guard<spin_mutex> lock(mutex_);
+            parked = std::exchange(parked_, 0);
             stopped_ = true;
             hint_.store(false, std::memory_order_relaxed);
         }
         space_.notify_all();
-        data_.notify_all();
-        idle_.notify_all();
+        if (parked) data_.release(static_cast<std::ptrdiff_t>(parked));
     }
+    // Statistics use the counters, never the task array.
+    void release_drained_storage() noexcept { buffer_.reset(); }
     std::size_t pending() const {
         std::lock_guard<spin_mutex> lock(mutex_);
         return pending_;
@@ -2789,24 +3396,38 @@ public:
         return pending_ + active_;
     }
 private:
+    // Work and idle requests are serialized by mutex_. A single flag
+    // covers every barrier waiting for the next fully drained queue.
+    void notify_idle() {
+        if (!active_ && !pending_ && idle_requested_.load(std::memory_order_relaxed)) {
+            idle_requested_.store(false, std::memory_order_release);
+            idle_requested_.notify_all();
+        }
+    }
     // Requires the lock. Copies up to `max` tasks out, oldest first, and moves
     // them from the pending count to the active count.
     std::size_t drain(sink_task* out, std::size_t max) {
         const auto count = (std::min)(max, pending_);
         const auto first = (std::min)(count, capacity_ - head_);
-        std::copy_n(buffer_.data() + head_, first, out);
-        std::copy_n(buffer_.data(), count - first, out + first);
+        std::copy_n(buffer_.get() + head_, first, out);
+        std::copy_n(buffer_.get(), count - first, out + first);
         head_ += first;
         if (head_ == capacity_) head_ = count - first;
         pending_ -= count;
         active_ += count;
+        // A caller taking less than a worker batch can leave part of a
+        // signalled batch behind. Hand that work to another parked caller.
+        if (max < sink_batch_max && pending_ && parked_) {
+            --parked_;
+            data_.release();
+        }
         // Only this thread pushes the hint back down, and it holds the lock, so
         // no producer can be interleaved between the test and the store.
         if (pending_ == 0) hint_.store(false, std::memory_order_relaxed);
         return count;
     }
     const std::size_t capacity_;
-    std::vector<sink_task> buffer_;
+    std::unique_ptr<sink_task[]> buffer_; // Each slot is assigned before it is read.
     // Producer-written and consumer-polled purely as a heuristic ("work may be
     // available"); relaxed suffices because a consumer that follows the hint
     // takes the lock and re-checks pending_ before touching the ring. Split onto
@@ -2814,9 +3435,11 @@ private:
     // coherence traffic.
     alignas(64) std::atomic<bool> hint_{false};
     mutable spin_mutex mutex_;
-    std::condition_variable_any data_, space_, idle_;
+    std::condition_variable_any space_;
+    std::atomic<bool> idle_requested_{false};
+    std::counting_semaphore<> data_{0};
     std::size_t head_ = 0, tail_ = 0, pending_ = 0, space_waiters_ = 0;
-    std::size_t active_ = 0, idle_waiters_ = 0;
+    std::size_t active_ = 0;
     alignas(64) std::size_t parked_ = 0;
     bool stopped_ = false;
 };
@@ -2923,22 +3546,20 @@ public:
                             (cfg.capture_thread_id ? sink::thread_id : 0u) |
                             (cfg.capture_logger_name ? sink::logger_name : 0u) |
                             (cfg.capture_source_location ? sink::source_location : 0u))),
-          pool_size_(cfg.sink_pool_size), single_threaded_(cfg.single_threaded) {
+          pool_size_(cfg.sink_pool_size),
+          pool_capacity_(!cfg.single_threaded && !cfg.async.enabled && cfg.parallel_sinks
+              ? (std::max)(std::size_t{2}, cfg.sink_queue_capacity) : 0),
+          single_threaded_(cfg.single_threaded) {
         pattern_.shrink_to_fit();
+        preset_ = classify_pattern(pattern_);
         capture_mask_.store(static_cast<unsigned char>(configured_metadata()), std::memory_order_relaxed);
         if (!single_threaded_ && cfg.async.enabled) {
             async_ = std::make_unique<async_state>(cfg.async);
-            queue_ = async_->queue.get();
             async_->worker = std::thread([this] { worker_loop(); });
-        } else if (!single_threaded_ && cfg.parallel_sinks) {
-            // The pool itself starts with the second sink: a single destination
-            // has nothing to parallelize, so it is written by the caller until
-            // fan-out exists (an explicit sink_pool_size still forces a pool).
-            parallel_ = std::make_unique<parallel_state>(cfg.sink_pool_size, cfg.sink_queue_capacity);
         }
         // A queued logger always owns its records; otherwise the caller may
         // format into view sinks until proven wrong (see inline_dispatch()).
-        inline_ok_.store(!queue_, std::memory_order_relaxed);
+        inline_ok_.store(!async_, std::memory_order_relaxed);
     }
     ~logger() {
         shutdown();
@@ -2957,7 +3578,7 @@ public:
         call_guard active(*this);
         if (!active) return;
         std::lock_guard<detail::compact_mutex> lk(sinks_mu_);
-        s->set_pattern(pattern_);
+        s->set_pattern(pattern_for_sink());
         s->set_thread_safe(!single_threaded_);
         if (!s->uses_views()) {
             views_only_.store(false, std::memory_order_release);
@@ -2968,7 +3589,9 @@ public:
         auto* previous = sinks_tail_.load(std::memory_order_relaxed);
         auto node = previous ? std::make_unique<sink_node>(std::move(s), previous->count + 1) : nullptr;
         auto* added = node ? node.get() : &first_sink_;
-        if (parallel_ && !parallel_->ready.load(std::memory_order_acquire) &&
+        // Only add_sink() creates the pool, under sinks_mu_. One destination
+        // needs no queue, job pool or worker state unless explicitly requested.
+        if (pool_capacity_ && !parallel_ &&
             (added->count >= 2 || pool_size_ != 0))
             start_parallel(added->count);
         if (previous) {
@@ -2989,11 +3612,14 @@ public:
         call_guard active(*this);
         if (!active) return;
         std::lock_guard<detail::compact_mutex> lk(sinks_mu_);
+        const auto kind = classify_pattern(pat);
+        if (kind != preset::custom) pat.shrink_to_fit();
         pattern_.swap(pat);
+        preset_ = kind;
         // Enable newly required fields before publishing sink patterns.
         update_metadata();
         if (auto current = current_sinks()) {
-            for (auto& s : current) s->set_pattern(pattern_);
+            for (auto& s : current) s->set_pattern(pattern_for_sink());
         }
     }
     void set_flush_on(level lv) noexcept {
@@ -3102,15 +3728,18 @@ public:
     void flush() {
         call_guard active(*this);
         if (!active) return;
-        if (queue_) {
+        if (async_) {
             // Per-tier publication positions include slots reserved by producers.
             // A count alone is insufficient because high-priority records can overtake lows.
-            const auto target = queue_->tails();
+            const auto target = async_->queue.tails();
             for (;;) {
-                const auto epoch = async_->progress.load(std::memory_order_acquire);
-                if (reached(async_->completed_hi.load(std::memory_order_acquire), target.hi) &&
+                const auto epoch = async_->dequeued.load(std::memory_order_acquire);
+                // Include the published count so stats() after flush also
+                // observes all records covered by this barrier.
+                if (reached(epoch, target.hi + target.lo) &&
+                    reached(async_->completed_hi.load(std::memory_order_acquire), target.hi) &&
                     reached(async_->completed_lo.load(std::memory_order_acquire), target.lo)) break;
-                async_->progress.wait(epoch, std::memory_order_acquire);
+                async_->dequeued.wait(epoch, std::memory_order_acquire);
             }
         }
         wait_parallel_idle();
@@ -3126,7 +3755,7 @@ public:
         calls_.fetch_or(closed_bit, std::memory_order_acq_rel);
         const auto submitted = counters().entries.fetch_or(closed_bit, std::memory_order_seq_cst);
         // Cancel blocked queue submissions before waiting for their guards.
-        if (queue_) queue_->signal_stop();
+        if (async_) async_->queue.signal_stop();
         for (;;) {
             const auto active = calls_.load(std::memory_order_acquire);
             if (active == closed_bit) break;
@@ -3139,18 +3768,21 @@ public:
         }
         if (async_) {
             async_->stop.store(true, std::memory_order_release);
-            queue_->signal_stop();
+            async_->queue.signal_stop();
             if (async_->worker.joinable()) async_->worker.join();
+            async_->queue.release_drained_storage();
+            decltype(async_->batch){}.swap(async_->batch);
         }
-        if (parallel_ && parallel_->tasks) stop_parallel();
+        if (parallel_) stop_parallel(*parallel_);
         flush_sinks();
         shutdown_done_ = true;
     }
     metrics_snapshot stats() const {
         metrics_snapshot result;
+        const auto* pool = current_parallel();
         result.dropped = async_ ? async_->dropped.load(std::memory_order_relaxed) : 0;
-        if (queue_) {
-            const auto accepted = queue_->tails();
+        if (async_) {
+            const auto accepted = async_->queue.tails();
             result.enqueued = accepted.hi + accepted.lo;
         } else result.enqueued = static_cast<std::size_t>(counters().entries.load(std::memory_order_acquire) & ~closed_bit);
         // Completed records: everything whose call already returned minus the
@@ -3158,8 +3790,8 @@ public:
         // and derived without adding any per-record work to the logging path.
         if (async_) {
             result.dequeued = async_->dequeued.load(std::memory_order_acquire);
-        } else if (parallel_ && parallel_->tasks) {
-            const auto outstanding = parallel_->tasks->outstanding();
+        } else if (pool) {
+            const auto outstanding = pool->tasks->outstanding();
             const auto returned = static_cast<std::size_t>(counters().returns.load(std::memory_order_acquire));
             result.dequeued = returned > outstanding ? returned - outstanding : 0;
         } else {
@@ -3167,11 +3799,11 @@ public:
         }
         result.flushed = static_cast<std::size_t>(flushed_.load(std::memory_order_relaxed));
         result.errors = static_cast<std::size_t>(errors_.load(std::memory_order_relaxed));
-        if (queue_) result.queue_size = queue_->size_relaxed();
-        else if (parallel_ && parallel_->tasks) result.queue_size = parallel_->tasks->pending();
+        if (async_) result.queue_size = async_->queue.size_relaxed();
+        else if (pool) result.queue_size = pool->tasks->pending();
         return result;
     }
-    std::size_t queue_capacity() const noexcept { return queue_ ? queue_->capacity() : 0; }
+    std::size_t queue_capacity() const noexcept { return async_ ? async_->queue.capacity() : 0; }
 
 private:
     struct parallel_state; // defined below with the rest of the dispatch state
@@ -3261,6 +3893,21 @@ private:
         logger* owner_;
         bool entered_ = false;
     };
+    // Transfer the original built-in string to the first sink. Later
+    // registrations can reconstruct it from static storage, even if the
+    // first sink threw. Custom patterns always keep their owning copy.
+    enum class preset : unsigned char { custom, logger, sink };
+    static preset classify_pattern(const std::string& pat) noexcept {
+        if (pat == detail::logger_pattern) return preset::logger;
+        if (pat == detail::sink_pattern) return preset::sink;
+        return preset::custom;
+    }
+    std::string pattern_for_sink() {
+        if (preset_ == preset::custom) return pattern_;
+        if (!pattern_.empty()) return std::exchange(pattern_, std::string{});
+        if (preset_ == preset::logger) return detail::logger_pattern;
+        return detail::sink_pattern;
+    }
     unsigned configured_metadata() const noexcept {
         return allowed_metadata() & (pattern_ == "{msg}" ? static_cast<unsigned>(required_metadata_)
                                                         : static_cast<unsigned>(sink::all_metadata));
@@ -3277,20 +3924,32 @@ private:
         if (single_threaded_) increment_local(errors_);
         else errors_.fetch_add(1, std::memory_order_relaxed);
     }
+    template <bool IdentityFormat = false>
     void submit_message(level lv, const std::source_location& loc, std::string_view message) {
         if (inline_dispatch()) { submit_view(lv, loc, message); return; }
-        submit(lv, loc, [&](std::string& out) { out.assign(message); }, message);
+        // On allocation failure the formatting API emits its format string.
+        const auto fallback = IdentityFormat ? std::string_view("{}") : message;
+        submit(lv, loc, [&](std::string& out) { out.assign(message); }, fallback);
     }
+    // Keep the identity format in the caller. The same message route
+    // borrows for immediate view sinks and copies for queued/owning sinks.
     template <class... Args>
     void submit_format(level lv, const std::source_location& loc, detail::format_string<Args...> fmt, Args&&... args) {
+        if constexpr (detail::plain_string_argument<Args...>) {
+            if (detail::format_view<Args...>(fmt) == "{}") {
+                submit_message<true>(lv, loc, std::string_view(args)...);
+                return;
+            }
+        }
+        submit_format_fields(lv, loc, fmt, std::forward<Args>(args)...);
+    }
+    template <class... Args>
+    void submit_format_fields(level lv, const std::source_location& loc, detail::format_string<Args...> fmt, Args&&... args) {
         const auto text = detail::format_view<Args...>(fmt);
         if constexpr (sizeof...(Args) == 0) {
             if (detail::has_no_braces(text)) { submit_message(lv, loc, text); return; }
         }
         if (inline_dispatch()) {
-            if constexpr (detail::plain_string_argument<Args...>) {
-                if (text == "{}") { submit_view(lv, loc, std::string_view(args)...); return; }
-            }
             if constexpr (detail::plain_string_argument<Args...>) {
                 if (submit_string(lv, loc, text, std::string_view(args)...)) return;
             } else if constexpr (detail::bare_field_arguments<Args...>) {
@@ -3313,13 +3972,20 @@ private:
     }
     template <class... Args>
     void submit_runtime(level lv, const std::source_location& loc, std::string_view fmt, Args&&... args) {
+        if constexpr (detail::plain_string_argument<Args...>) {
+            if (fmt == "{}") {
+                submit_message<true>(lv, loc, std::string_view(args)...);
+                return;
+            }
+        }
+        submit_runtime_fields(lv, loc, fmt, std::forward<Args>(args)...);
+    }
+    template <class... Args>
+    void submit_runtime_fields(level lv, const std::source_location& loc, std::string_view fmt, Args&&... args) {
         if constexpr (sizeof...(Args) == 0) {
             if (detail::has_no_braces(fmt)) { submit_message(lv, loc, fmt); return; }
         }
         if (inline_dispatch()) {
-            if constexpr (detail::plain_string_argument<Args...>) {
-                if (fmt == "{}") { submit_view(lv, loc, std::string_view(args)...); return; }
-            }
             if constexpr (detail::plain_string_argument<Args...>) {
                 if (submit_string(lv, loc, fmt, std::string_view(args)...)) return;
             } else if constexpr (detail::bare_field_arguments<Args...>) {
@@ -3398,6 +4064,7 @@ private:
         detail::bare_run runs[max_runs];
         // A terminal integer field has just one literal span. Validate it
         // before taking the log guard, including for runtime format strings.
+        constexpr bool strings = sizeof...(Args) > 1 && (detail::plain_string_argument<Args> && ...);
         bool hexadecimal = false;
         if constexpr (detail::one_integer_field<Args...>) {
             if (text.size() <= 32 && (text.ends_with("{}") || text.ends_with("{:x}"))) {
@@ -3407,7 +4074,7 @@ private:
                 runs[0] = {0, static_cast<std::uint32_t>(prefix)};
                 runs[1] = {static_cast<std::uint32_t>(text.size()), 0};
             } else if (!detail::plan_bare_arguments<1>(text, runs)) return false;
-        } else if (!detail::plan_bare_arguments<sizeof...(Args)>(text, runs)) return false;
+        } else if (!detail::plan_bare_arguments<sizeof...(Args), strings>(text, runs)) return false;
         if (!detail::bare_arguments_valid(args...)) return false;
         log_guard active(*this);
         if (!active) return true;
@@ -3424,7 +4091,9 @@ private:
         detail::text_buffer buffer;
         bool rendered = false;
         try {
-            detail::emit_bare_fields(buffer, text.data(), runs, args...);
+            if constexpr (strings)
+                detail::emit_string_fields(buffer, text, runs, std::string_view(args)...);
+            else detail::emit_bare_fields(buffer, text.data(), runs, args...);
             rendered = true;
         } catch (...) {
             // Same contract as a failing formatter: count the error and deliver
@@ -3487,7 +4156,7 @@ private:
         log_guard active(*this);
         if (!active) return;
         const auto capture = capture_mask_.load(std::memory_order_acquire);
-        if (queue_) {
+        if (async_) {
             // Construct the compact queue record directly. In particular, short
             // payloads need no intermediate owning event / small-string move.
             detail::queued_event queued;
@@ -3502,8 +4171,8 @@ private:
             const bool urgent = lv >= level::warn && lv <= level::critical;
             const int weight = urgent ? 3 : 0;
             const bool accepted = !async_->config.drop_when_full || lv >= level::warn
-                ? queue_->push_blocking(std::move(queued), weight)
-                : queue_->try_push(std::move(queued), weight);
+                ? async_->queue.push_blocking(std::move(queued), weight)
+                : async_->queue.try_push(std::move(queued), weight);
             if (!accepted) async_->dropped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -3566,36 +4235,35 @@ private:
         for (std::size_t i = pushed; i < count; ++i) finish_job(pool, *tasks[i].job);
         return pushed == count;
     }
-    void finish_job(parallel_state& pool, detail::parallel_job& job) noexcept {
-        if (job.remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    void finish_job(parallel_state& pool, detail::parallel_job& job, std::size_t count = 1) noexcept {
+        if (job.remaining.fetch_sub(count, std::memory_order_acq_rel) == count) {
             if (job.flush_event) flushed_.fetch_add(1, std::memory_order_relaxed);
             pool.jobs.retire(&job); // Recycle for the next record.
         }
     }
     void start_parallel(std::size_t sinks) {
-        const auto threads = (std::max)(std::size_t{1}, parallel_->pool_size ? parallel_->pool_size : sinks);
-        parallel_->stop.store(false, std::memory_order_relaxed);
-        parallel_->tasks = std::make_unique<detail::task_queue>(parallel_->capacity);
-        parallel_->workers.reserve(threads);
+        const auto threads = pool_size_ ? pool_size_ : sinks;
+        auto pool = std::make_unique<parallel_state>(pool_capacity_);
+        pool->workers.reserve(threads);
         try {
             for (std::size_t i = 0; i < threads; ++i)
-                parallel_->workers.emplace_back([this] { parallel_worker(); });
+                pool->workers.emplace_back([this, state = pool.get()] { parallel_worker(*state); });
         } catch (...) {
-            // Leave the logger fully functional in synchronous mode.
-            parallel_->stop.store(true, std::memory_order_release);
-            parallel_->tasks->stop();
-            for (auto& worker : parallel_->workers) if (worker.joinable()) worker.join();
-            parallel_->workers.clear();
+            // Keep the logger synchronous and allow a later registration to retry.
+            stop_parallel(*pool);
             throw;
         }
+        parallel_ = std::move(pool);
         inline_ok_.store(false, std::memory_order_relaxed);
-        parallel_->ready.store(true, std::memory_order_release);
+        parallel_ready_.store(true, std::memory_order_release);
     }
-    void stop_parallel() noexcept {
-        parallel_->stop.store(true, std::memory_order_release);
-        parallel_->tasks->stop();
-        for (auto& worker : parallel_->workers) if (worker.joinable()) worker.join();
-        parallel_->workers.clear();
+    static void stop_parallel(parallel_state& pool) noexcept {
+        pool.stop.store(true, std::memory_order_release);
+        pool.tasks->stop();
+        for (auto& worker : pool.workers) if (worker.joinable()) worker.join();
+        decltype(pool.workers){}.swap(pool.workers);
+        pool.tasks->release_drained_storage();
+        pool.jobs.release_storage();
     }
     // Waits for every record accepted before the call: the queue must be empty
     // and no worker may still hold a drained batch. Producers running
@@ -3604,10 +4272,9 @@ private:
     // must be thread-safe, which add_sink() already arranges for built-in
     // sinks.
     void wait_parallel_idle() {
-        if (current_parallel()) parallel_->tasks->wait_idle();
+        if (auto* pool = current_parallel()) pool->tasks->wait_idle();
     }
-    void parallel_worker() {
-        auto& pool = *parallel_;
+    void parallel_worker(parallel_state& pool) {
         std::array<detail::sink_task, detail::sink_batch_max> batch{};
         std::size_t completed = 0;
         for (;;) {
@@ -3617,11 +4284,17 @@ private:
                 if (pool.stop.load(std::memory_order_acquire)) break;
                 continue;
             }
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto& task = batch[i];
-                write_one(*task.output, task.job->event);
-                if (task.job->flush_event) flush_one(*task.output);
-                finish_job(pool, *task.job);
+            // Adjacent tasks share one record. Return their references in
+            // one operation, even when another worker handles the other half.
+            for (std::size_t i = 0; i < n;) {
+                auto* job = batch[i].job;
+                const auto first = i;
+                do {
+                    auto& output = *batch[i++].output;
+                    write_one(output, job->event);
+                    if (job->flush_event) flush_one(output);
+                } while (i < n && batch[i].job == job);
+                finish_job(pool, *job, i - first);
             }
             completed = n;
         }
@@ -3670,8 +4343,13 @@ private:
         const bool periodic = async_->config.flush_every.count() > 0;
         auto next_flush = periodic ? flush_deadline(std::chrono::steady_clock::now())
                                    : std::chrono::steady_clock::time_point{};
+        // After an idle wait, deliver the first record without chasing
+        // a burst of arriving producers. Resume full batches immediately.
+        const auto batch_max = async_->config.batch_max;
+        auto limit = batch_max;
         for (;;) {
-            const auto n = queue_->pop_batch(async_->batch, async_->config.batch_max);
+            const auto n = async_->queue.pop_batch(async_->batch, limit);
+            limit = batch_max;
             if (n) {
                 if (auto current = current_sinks()) {
                     if (views_only_.load(std::memory_order_acquire)) {
@@ -3706,15 +4384,16 @@ private:
                 }
                 async_->batch.clear(); // Release payloads before sleeping; reuse only the vector storage.
                 std::string{}.swap(e.payload);
-                async_->dequeued.fetch_add(n, std::memory_order_release);
-                const auto heads = queue_->heads();
+                const auto heads = async_->queue.heads();
                 async_->completed_hi.store(heads.hi, std::memory_order_release);
                 async_->completed_lo.store(heads.lo, std::memory_order_release);
-                async_->progress.fetch_add(1, std::memory_order_release);
-                async_->progress.notify_all();
+                // Only this thread completes records. The sum advances on
+                // every batch and also serves as the flush wait epoch.
+                async_->dequeued.store(heads.hi + heads.lo, std::memory_order_release);
+                async_->dequeued.notify_all();
             } else if (async_->stop.load(std::memory_order_acquire)) {
                 // Shutdown sets this only after every in-flight producer has left.
-                if (queue_->size_relaxed() == 0) break;
+                if (async_->queue.size_relaxed() == 0) break;
             }
             auto wait = std::chrono::milliseconds(1000);
             if (periodic) {
@@ -3729,42 +4408,46 @@ private:
                     std::chrono::ceil<std::chrono::milliseconds>(
                         (std::min)(next_flush - now, std::chrono::steady_clock::duration(std::chrono::seconds(1)))));
             }
-            if (!n) queue_->wait_for_data(wait);
+            if (!n) {
+                async_->queue.wait_for_data(wait);
+                limit = 1;
+            }
         }
     }
 
     // Async buffers and parallel scheduling exist only in the modes using them.
-    struct async_state {
+    // Keep the producer tail separate from consumer writes. The batch
+    // can share a 128-byte line with the FIFO head, both owned by the worker.
+    struct alignas(128) async_state {
         explicit async_state(logger_config::async_cfg settings) : config(settings),
-            queue(std::make_unique<dual_queue<detail::queued_event>>(settings.queue_capacity, settings.weighted_queue)) {
-            config.batch_max = std::clamp<std::size_t>(config.batch_max, 1, queue->capacity());
+            queue(settings.queue_capacity, settings.weighted_queue) {
+            config.batch_max = std::clamp<std::size_t>(config.batch_max, 1, queue.capacity());
             batch.reserve(config.batch_max);
         }
         logger_config::async_cfg config;
-        std::unique_ptr<dual_queue<detail::queued_event>> queue;
+        dual_queue<detail::queued_event> queue;
         alignas(64) std::vector<detail::queued_event> batch;
         std::thread worker;
         std::atomic<bool> stop{false};
-        std::atomic<std::size_t> completed_hi{0}, completed_lo{0}, progress{0}, dequeued{0};
+        std::atomic<std::size_t> completed_hi{0}, completed_lo{0}, dequeued{0};
         alignas(64) std::atomic<std::size_t> dropped{0};
         // Producer admission must not invalidate the consumer's dispatch state.
         alignas(64) log_counters counters;
     };
     struct parallel_state {
-        parallel_state(std::size_t threads, std::size_t pending)
-            : pool_size(threads), capacity((std::max)(std::size_t{2}, pending)) {}
-        const std::size_t pool_size, capacity; // pool_size 0 => one worker per sink
-
+        explicit parallel_state(std::size_t pending) : tasks(std::make_unique<detail::task_queue>(pending)) {}
+        // Keep the queue's synchronization state separate from the job pool.
         std::unique_ptr<detail::task_queue> tasks;
         std::vector<std::thread> workers;
-        detail::job_pool jobs; // also the flush barrier and the dequeued count
-        std::atomic<bool> ready{false}, stop{false};
+        std::atomic<bool> stop{false};
+        detail::job_pool jobs;
     };
     log_counters& counters() const noexcept {
         return async_ ? async_->counters : inline_counters_;
     }
     parallel_state* current_parallel() const noexcept {
-        return parallel_ && parallel_->ready.load(std::memory_order_acquire) ? parallel_.get() : nullptr;
+        // The owner is written once and stays alive through shutdown.
+        return parallel_ready_.load(std::memory_order_acquire) ? parallel_.get() : nullptr;
     }
     // Single-thread mode uses plain loads/stores, sharing storage with MT counters.
     static std::uint64_t increment_local(std::atomic<std::uint64_t>& value) noexcept {
@@ -3776,7 +4459,6 @@ private:
     std::string name_, pattern_;
     sink_node first_sink_{nullptr, 1};
     std::atomic<sink_node*> sinks_tail_{nullptr};
-    dual_queue<detail::queued_event>* queue_ = nullptr;
     std::unique_ptr<async_state> async_;
     std::unique_ptr<parallel_state> parallel_;
     std::atomic<std::uint64_t> calls_{0};
@@ -3786,8 +4468,11 @@ private:
     std::atomic<unsigned char> capture_mask_{0};
     const unsigned char allowed_metadata_;
     unsigned char required_metadata_ = 0;
+    preset preset_ = preset::custom;
     const std::size_t pool_size_; // 0 => pool size follows the sink count
+    const std::size_t pool_capacity_; // 0 disables the pool
     const bool single_threaded_;
+    std::atomic<bool> parallel_ready_{false};
     std::atomic<bool> views_only_{true};
     std::atomic<bool> inline_ok_{true};
     detail::compact_mutex sinks_mu_, shutdown_mu_;

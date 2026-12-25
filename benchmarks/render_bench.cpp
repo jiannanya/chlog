@@ -77,6 +77,62 @@ public:
     std::size_t bytes = 0;
 };
 
+// Give each field size its own thread so the cold sample starts with an
+// empty block list. Count only the log calls, including the first one.
+int string_allocations() {
+    bool valid = true;
+    for (auto size : {16u, 1024u, 2048u, 4096u, 16384u}) {
+        std::thread worker([&] {
+            chlog::logger_config config;
+            config.single_threaded = true;
+            config.pattern = "{msg}";
+            chlog::logger logger(config);
+            auto output = std::make_shared<format_count_sink>();
+            logger.add_sink(output);
+            const std::string text(size, 'x');
+            const std::string_view view = text;
+            for (auto calls : {1u, 96u}) {
+                output->bytes = 0;
+                allocation_count = allocated_bytes = 0;
+                track_allocations = true;
+                for (unsigned i = 0; i < calls; ++i) logger.info("a {} : {} / {}", text, view, text);
+                track_allocations = false;
+                if (output->bytes != calls * (3 * size + 8) || logger.stats().errors) valid = false;
+                std::cout << "STRINGS field_size=" << size << " calls=" << calls
+                          << " allocations=" << allocation_count << " allocated_bytes=" << allocated_bytes << '\n';
+            }
+        });
+        worker.join();
+    }
+    return valid ? 0 : 1;
+}
+
+// Each queued record owns a fresh payload. A reused destination would hide
+// the cost of a second allocation when the suffix outgrows the first one.
+int owned_allocations() {
+    constexpr unsigned calls = 96;
+    for (auto size : {3u, 22u, 40u, 120u, 1024u, 4096u, 16384u}) {
+        const std::string value(size, 'x');
+        const auto expected = "prefix " + value + " suffix";
+        for (bool runtime : {false, true}) {
+            allocation_count = allocated_bytes = 0;
+            track_allocations = true;
+            bool valid = true;
+            for (unsigned i = 0; i < calls; ++i) {
+                const auto result = runtime
+                    ? chlog::detail::vformat_payload("prefix {} suffix", std::string_view(value))
+                    : chlog::detail::format_payload("prefix {} suffix", value);
+                if (result != expected) valid = false;
+            }
+            track_allocations = false;
+            if (!valid) return 1;
+            std::cout << "OWNED_FORMAT size=" << size << " runtime=" << runtime << " calls=" << calls
+                      << " allocations=" << allocation_count << " allocated_bytes=" << allocated_bytes << '\n';
+        }
+    }
+    return 0;
+}
+
 // Measure only warmed sink calls. Preparing the event, flushing, and checking
 // the delivered bytes stay outside the allocation counters.
 int file_allocations(const std::filesystem::path& directory) {
@@ -110,6 +166,19 @@ int pattern_allocations(const std::filesystem::path& directory) {
     chlog::log_event event;
     event.name = "worker";
     event.ts = std::chrono::system_clock::now();
+    // Isolate descriptor storage from input ownership and rendered output.
+    event.payload = "ready";
+    for (const auto pattern : {"{name}", "{msg}!", "{name}:{msg}", "{msg}/{msg}",
+                               "[{name}]{msg}", "{lvl}:{msg}", "{ts}:{lvl}:{msg}"}) {
+        std::string input(pattern);
+        allocation_count = allocated_bytes = 0;
+        track_allocations = true;
+        chlog::detail::compiled_pattern compiled(std::move(input));
+        track_allocations = false;
+        const auto rendered = compiled.render(event);
+        std::cout << "COMPILE pattern=" << pattern << " allocations=" << allocation_count
+                  << " allocated_bytes=" << allocated_bytes << " output_bytes=" << rendered.size() << '\n';
+    }
     for (const std::size_t size : {8u, 16384u, 131072u}) {
         event.payload.assign(size, 'x');
         for (const auto pattern : {"literal", "{name}", "{name}:{msg}", "{msg}/{msg}"}) {
@@ -143,6 +212,8 @@ int pattern_allocations(const std::filesystem::path& directory) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--string-allocations") return string_allocations();
+    if (argc == 2 && std::string_view(argv[1]) == "--owned-allocations") return owned_allocations();
     const auto directory = std::filesystem::temp_directory_path() /
         ("chlog-allocation-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!std::filesystem::create_directory(directory)) throw std::runtime_error("benchmark directory exists");
