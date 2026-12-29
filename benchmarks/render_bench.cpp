@@ -81,7 +81,8 @@ public:
 // empty block list. Count only the log calls, including the first one.
 int string_allocations() {
     bool valid = true;
-    for (auto size : {16u, 1024u, 2048u, 4096u, 16384u}) {
+    // 3 * 2728 + 8 is exactly the cache limit for the all-string case.
+    for (bool mixed : {false, true}) for (auto size : {16u, 24u, 1024u, 2048u, 2727u, 2728u, 2729u, 4096u, 16384u}) {
         std::thread worker([&] {
             chlog::logger_config config;
             config.single_threaded = true;
@@ -95,16 +96,35 @@ int string_allocations() {
                 output->bytes = 0;
                 allocation_count = allocated_bytes = 0;
                 track_allocations = true;
-                for (unsigned i = 0; i < calls; ++i) logger.info("a {} : {} / {}", text, view, text);
+                for (unsigned i = 0; i < calls; ++i) {
+                    if (mixed) logger.info("{}/{}/{}/{}/{}", text, 42, view, true, text);
+                    else logger.info("a {} : {} / {}", text, view, text);
+                }
                 track_allocations = false;
-                if (output->bytes != calls * (3 * size + 8) || logger.stats().errors) valid = false;
-                std::cout << "STRINGS field_size=" << size << " calls=" << calls
+                if (output->bytes != calls * (3 * size + (mixed ? 10 : 8)) || logger.stats().errors) valid = false;
+                std::cout << (mixed ? "MIXED" : "STRINGS") << " field_size=" << size << " calls=" << calls
                           << " allocations=" << allocation_count << " allocated_bytes=" << allocated_bytes << '\n';
             }
         });
         worker.join();
     }
     return valid ? 0 : 1;
+}
+
+// Isolate the cost of initializing the ring from thread creation and shutdown.
+int queue_initialization() {
+    for (std::size_t capacity : {8u, 256u, 1000u, 16384u, 65536u}) {
+        const auto calls = (std::min)(std::size_t{50000}, 8000000 / capacity);
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < calls; ++i) {
+            chlog::detail::mpsc_ring<chlog::detail::queued_event> ring(capacity, nullptr);
+            if (ring.ready() || ring.capacity() != capacity) return 1;
+        }
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start);
+        std::cout << "QUEUE_INIT capacity=" << capacity << " calls=" << calls
+                  << " ns_per_ring=" << elapsed.count() * 1e9 / calls << '\n';
+    }
+    return 0;
 }
 
 // Each queued record owns a fresh payload. A reused destination would hide
@@ -243,6 +263,7 @@ int pattern_allocations(const std::filesystem::path& directory) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--queue-init") return queue_initialization();
     if (argc == 2 && std::string_view(argv[1]) == "--string-allocations") return string_allocations();
     if (argc == 2 && std::string_view(argv[1]) == "--owned-allocations") return owned_allocations();
     if (argc == 2 && std::string_view(argv[1]) == "--json-allocations") return json_allocations();

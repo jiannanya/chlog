@@ -61,6 +61,23 @@ fmt 复用上限为 8,192 字节。分配时按完整记录的长度申请，避
 
 `backlog_padded` 使用同一格式，按上文的阻塞方法填满队列。输入为 1,024 字节时，std 的分配次数从 131,074 降至 65,537，累计申请量从 152,176,914 降至 68,158,480 字节。积压峰值从 72,371,330 降至 72,370,048 字节，主要节省来自临时分配。fmt 的三项数值均与优化后的 std 相同，前后保持不变。两种后端各运行三次，每次均处理 65,537 条，销毁后跟踪到的保留字节为零。
 
+## 同步视图的长消息与队列初始化
+
+同步视图可以借用线程上的渲染缓冲区。当普通 `{}` 字段中有至少两个 `std::string` 或 `std::string_view`，其余参数为整数、字符或布尔值时，先检查整条消息能否放入 2 KiB 的内联缓冲区。上界包括格式串、字符串长度和整数转换可能需要的空间。能放下时按顺序写入，省去每次追加的扩容判断。否则先把数字写到小缓冲区，再按完整长度一次预留。含 C 字符串的混合消息仍沿用原路径。
+
+当最后一次写入的长度已知时，扩容无需为后续追加留出多余空间。原本刚好能放进 8 KiB 缓存的消息不再因为额外预留而无法复用。接近上限的缓冲区可能因此留在当前线程，缓存上限仍为每线程两块、合计 16 KiB。
+
+以下使用同一份 `--string-allocations` 基准对照 `3464a59` 和本次改动。每组在新线程内先测一次，再测连续 96 次。两个后端的计数一致。字节数为测量区间内 C++ 分配请求的累计值，不能用来推算进程常驻内存。混合格式为 `{}/{}/{}/{}/{}`，三个等长字符串之间依次插入 `42` 和 `true`。
+
+| 消息 | 调用次数 | 分配次数 | 累计申请字节 |
+|---|---:|---:|---:|
+| 混合，6,154 字节 | 首次 | 3 → 1 | 14,592 → 6,218 |
+| 混合，8,191 字节 | 96 | 288 → 0 | 1,620,192 → 0 |
+| 纯字符串，8,192 字节 | 96 | 96 → 0 | 792,576 → 0 |
+| 混合，12,298 字节 | 96 | 288 → 96 | 2,381,760 → 1,180,608 |
+
+`--queue-init` 单独测量环形队列构造和析构，排除工作线程启停。槽位的原子序号直接用首个票号构造，省去先给每个槽位的序号写零的一轮遍历。Apple M4 Max 上 16 对交替运行的进程中，16,384 槽的每个队列耗时中位数从 std 的 23.43 微秒降到 12.02 微秒，fmt 从 23.36 微秒降到 11.95 微秒。此项只反映队列创建和销毁成本。
+
 ## 复测
 
 构建 `chlog_bench_allocations` 需要 CMake 能找到 spdlog。不同版本的库使用相同的基准源码和编译参数。每条命令分别运行一个进程。`chlog_render_bench` 和 `chlog_bench_hotpaths` 默认使用 std，在另一个构建目录加上 `-DCHLOG_USE_FMT=ON` 可复测 fmt。
@@ -70,6 +87,8 @@ cmake -S . -B build-owned -DCMAKE_BUILD_TYPE=Release -DCHLOG_BUILD_BENCHMARKS=ON
 cmake --build build-owned --target chlog_render_bench chlog_bench_allocations chlog_bench_hotpaths
 build-owned/chlog_bench_hotpaths 470000 format_specs runtime_specs
 build-owned/chlog_render_bench 12000
+build-owned/chlog_render_bench --queue-init
+build-owned/chlog_render_bench --string-allocations
 build-owned/chlog_render_bench --owned-allocations
 build-owned/chlog_render_bench --json-allocations
 build-owned/chlog_bench_allocations chlog backlog 1024

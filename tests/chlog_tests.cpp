@@ -1949,6 +1949,23 @@ void fastformat_tests() {
         logger.info("prefix {} suffix", std::string_view{});
         expected.push_back(reference_format_value("[{:>65535}]", std::string_view{}));
         logger.info("[{:>65535}]", std::string_view{});
+        // Cross the inline threshold, the reusable block limit and the
+        // oversized allocation path with both string and mixed fields.
+        for (auto n : {0u, 16u, 17u, 24u, 32u, 33u, 947u, 948u, 991u, 992u, 1024u,
+                       2727u, 2728u, 2729u, 4096u, 16384u}) {
+            std::string text(n, 'a');
+            if (n) text[n / 2] = '\0';
+            const std::string_view view(text);
+            expected.push_back(reference_format_value("a {} : {} / {}", text, view, text));
+            logger.info("a {} : {} / {}", text, view, text);
+            expected.push_back(reference_format_value("{}/{}/{}/{}/{}", text, 42, view, true, text));
+            logger.info(std::string_view("{}/{}/{}/{}/{}"), text, 42, view, true, text);
+            expected.push_back(reference_format_value("{}|{}|{}|{}|{}|{}!", view, INT64_MIN, '\0', text, UINT64_MAX, "end"));
+            logger.info("{}|{}|{}|{}|{}|{}!", view, INT64_MIN, '\0', text, UINT64_MAX, "end");
+            expected.push_back(reference_format_value("{}{}{}{}{}{}{}{}", INT64_MIN, view, '\0', text,
+                                                      UINT64_MAX, false, 42u, -42));
+            logger.info("{}{}{}{}{}{}{}{}", INT64_MIN, view, '\0', text, UINT64_MAX, false, 42u, -42);
+        }
         logger.shutdown();
         CHECK(logger.stats().errors == 0 && output->events.size() == expected.size());
         for (const auto& event : output->events) CHECK(event.payload == expected.at(event.seq));

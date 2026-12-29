@@ -449,6 +449,29 @@ inline constexpr bool one_integer_field = sizeof...(Args) == 1 &&
       !std::is_same_v<std::remove_cvref_t<Args>, char> &&
       !std::is_same_v<std::remove_cvref_t<Args>, bool>) && ...);
 
+// Writable tail for a bare record whose maximum size has already
+// been checked, including the scratch space for to_chars.
+struct bare_cursor {
+    char* next;
+    char* reserve_tail(std::size_t) const noexcept { return next; }
+    void commit_tail(std::size_t n) noexcept { next += n; }
+    void push_back(char c) noexcept { *next++ = c; }
+};
+inline void buffer_append(bare_cursor& out, const char* data, std::size_t size) noexcept {
+    copy_bytes(out.next, data, size);
+    out.next += size;
+}
+
+// Avoid a memcpy call for 17-32 byte string values, without adding a
+// length test to every separator copied by buffer_append.
+template <bool>
+inline void append_bare_value(bare_cursor& out, std::string_view value) noexcept {
+    const auto n = value.size();
+    if (n > 16 && n <= 32) copy_ends<16>(out.next, value.data(), n);
+    else copy_bytes(out.next, value.data(), n);
+    out.next += n;
+}
+
 // For a short format, both literal spans and the formatted integer fit on the
 // stack. The caller can borrow the result for immediate synchronous dispatch.
 template <int Base = 10, class Integer>
@@ -489,6 +512,8 @@ inline void emit_string_fields(Output& out, std::string_view text, const bare_ru
         }
         out.resize(size);
         dest = out.data() + start;
+    } else if constexpr (requires { out.reserve_final_tail(length); }) {
+        dest = out.reserve_final_tail(length);
     } else dest = out.reserve_tail(length);
 
     const auto* literal = runs;
@@ -1363,18 +1388,28 @@ public:
         if (count > capacity_ - size_) grow(count);
         return data_ + size_;
     }
+    // The last write knows the full record size. Growth headroom must
+    // not make an otherwise reusable block too large for the cache.
+    char* reserve_final_tail(std::size_t count) {
+        if (count > capacity_ - size_) grow<true>(count);
+        return data_ + size_;
+    }
     char* available_tail(std::size_t count) noexcept {
         return count <= capacity_ - size_ ? data_ + size_ : nullptr;
     }
     void commit_tail(std::size_t count) noexcept { size_ += count; }
 private:
+    template <bool Complete = false>
     void grow(std::size_t extra) {
         constexpr auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
         if (extra > limit - size_) throw std::length_error("chlog: rendered record too large");
         const auto required = size_ + extra;
         // Leave room for the newline and small suffixes after a large payload.
-        const auto next = (std::max)(required + (std::min)(growth_headroom, limit - required),
-                                    capacity_ + (std::min)(capacity_ / 2, limit - capacity_));
+        auto next = (std::max)(required + (std::min)(growth_headroom, limit - required),
+                               capacity_ + (std::min)(capacity_ / 2, limit - capacity_));
+        if constexpr (Complete) {
+            next = required > block_retain_limit ? required : (std::min)(next, block_retain_limit);
+        }
         std::size_t reused = 0;
         // Reuse asks only for the bytes actually needed, not for the growth
         // headroom above: a resident block that fits the record exactly is
@@ -1441,7 +1476,7 @@ inline void write_padded_string(Destination* out, std::string_view text, std::st
     char* dest;
     if constexpr (std::is_same_v<Destination, text_buffer>) {
         size = padded_size(plan.prefix + suffix, value, padding);
-        dest = out->reserve_tail(size);
+        dest = out->reserve_final_tail(size);
     } else dest = out;
     copy_bytes(dest, text.data(), plan.prefix);
     dest += plan.prefix;
@@ -3287,7 +3322,8 @@ public:
         if (cap_ > static_cast<std::size_t>((std::numeric_limits<std::intptr_t>::max)()) / sizeof(cell))
             throw std::length_error("chlog: queue capacity too large");
         buffer_.reset(new cell[cap_]);
-        for (std::size_t i = 0; i < cap_; ++i) buffer_[i].seq.store(ticket(i), std::memory_order_relaxed);
+        for (std::size_t i = 0; i < cap_; ++i)
+            std::construct_at(&buffer_[i].seq, ticket(i));
     }
     ~mpsc_ring() {
         if (!buffer_) return;
@@ -3455,7 +3491,12 @@ private:
     }
 
     struct cell {
-        std::atomic<std::size_t> seq{0};
+        // Leave the union inactive until the ring constructs seq with
+        // its initial ticket. Default-constructing the atomic first would
+        // zero every cache line in a separate pass over the entire ring.
+        union { std::atomic<std::size_t> seq; };
+        cell() noexcept {}
+        static_assert(std::is_trivially_destructible_v<decltype(seq)>);
         alignas(stored_type) unsigned char storage[sizeof(stored_type)];
     };
     std::size_t index(std::size_t pos) const noexcept {
@@ -4450,19 +4491,53 @@ private:
             }
         }
         detail::text_buffer buffer;
+        constexpr bool mixed = !strings && detail::measure_mixed_fields<Args...> &&
+            (0 + ... + int(detail::plain_string_argument<Args>)) >= 2 &&
+            ((detail::plain_string_argument<Args> || std::is_integral_v<Args>) && ...);
+        if constexpr (mixed) {
+            const auto bytes = []<class T>(const T& arg) -> std::size_t {
+                if constexpr (detail::plain_string_argument<T>) return arg.size();
+                else return 0;
+            };
+            // The first integer can request 64 bytes. Later fields require
+            // digits10 + 2, one character or at most five bytes for a bool.
+            constexpr auto capacity = detail::text_buffer::inline_capacity;
+            constexpr std::size_t reserve = 64 + (0 + ... + (detail::plain_string_argument<Args> ? 0 :
+                (std::max)(5, std::numeric_limits<Args>::digits10 + 2)));
+            static_assert(reserve <= capacity);
+            // The OR bounds each span individually before summing, so even
+            // oversized views cannot wrap the sum into the inline range.
+            // The format bounds all literals. At most eight fields fit the plan.
+            if ((text.size() | ... | bytes(args)) < capacity &&
+                (text.size() + ... + bytes(args)) <= capacity - reserve) {
+                const auto field = []<class T>(const T& arg) -> decltype(auto) {
+                    if constexpr (detail::plain_string_argument<T>) return std::string_view(arg);
+                    else return arg;
+                };
+                auto* storage = buffer.reserve_tail(capacity);
+                detail::bare_cursor writer{storage};
+                detail::emit_bare_fields(writer, text.data(), runs, field(args)...);
+                buffer.commit_tail(static_cast<std::size_t>(writer.next - storage));
+                dispatch_view(lv, loc, buffer.view(), active.sequence);
+                return true;
+            }
+        }
         bool rendered = false;
         try {
-            if constexpr (strings)
+            if constexpr (mixed) {
+                // The upper bound did not fit. Reserve the exact length once.
+                detail::emit_string_fields(buffer, text, runs, detail::measured_field<Args>{}.get(args)...);
+            } else if constexpr (strings) {
                 detail::emit_string_fields(buffer, text, runs, std::string_view(args)...);
-            else detail::emit_bare_fields(buffer, text.data(), runs, args...);
+            } else detail::emit_bare_fields(buffer, text.data(), runs, args...);
             rendered = true;
         } catch (...) {
             // Same contract as a failing formatter: count the error and deliver
             // the unformatted text.
             error();
         }
-        // One dispatch site only: this function is inlined into the hot logging
-        // entry point, and the handler must not duplicate that body.
+        // Keep error delivery outside the handler and share the dispatch site
+        // with successful buffer rendering.
         dispatch_view(lv, loc, rendered ? buffer.view() : text, active.sequence);
         return true;
     }
