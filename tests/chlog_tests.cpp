@@ -374,6 +374,28 @@ void formatting() {
         CHECK(buffer.view() == prefix + expected);
         CHECK(chlog::json_escape(input) == expected);
     }
+    // The last packed store can touch two scratch bytes beyond the 384
+    // output bytes. Exercise both sides of that boundary and a growing tail.
+    for (auto room : {384u, 385u, 386u, 387u}) {
+        for (auto length : {64u, 385u, 386u, 387u, 4097u}) {
+            const std::string prefix(chlog::detail::text_buffer::inline_capacity - room, 'p');
+            std::string raw(length, '\x01');
+            for (std::size_t i = 64; i < length; ++i) raw[i] = static_cast<char>(i);
+            std::string expected;
+            for (unsigned char c : raw) append_reference(expected, c);
+            chlog::detail::text_buffer buffer;
+            buffer += prefix;
+            chlog::detail::append_json_escaped(buffer, raw);
+            buffer += "end";
+            CHECK(buffer.view() == prefix + expected + "end");
+            CHECK(chlog::json_escape(raw) == expected);
+            const auto hint = chlog::detail::json_reserve_hint(raw);
+            CHECK(hint == raw.size() || hint == expected.size());
+            chlog::log_event event;
+            event.payload = raw;
+            CHECK(chlog::detail::render_json(event).ends_with("\"msg\":\"" + expected + "\"}"));
+        }
+    }
     recording_sink buffer_test;
     chlog::log_event buffer_event;
     buffer_event.name = "buffer";
@@ -1749,6 +1771,17 @@ void fastformat_tests() {
         CHECK(chlog::detail::format_bare_fields(out, "{}{}", view, empty));
         CHECK(out == "prefix" + text);
         const std::string printable(length, 'p');
+        const auto lo = (std::numeric_limits<std::int64_t>::min)();
+        const auto hi = (std::numeric_limits<std::uint64_t>::max)();
+        CHECK(chlog::detail::format_payload("[{}]", printable.c_str()) == "[" + printable + "]");
+        CHECK(chlog::detail::vformat_payload("id={} path={} status={}", lo, view, hi) ==
+              reference_format_value("id={} path={} status={}", lo, view, hi));
+        constexpr auto mixed = "{}|{}|{}|{}|{}|{}|{}|{}!";
+        const auto record = reference_format_value(mixed, text, lo, false, hi, '\0', "abc", printable.c_str(), empty);
+        CHECK(chlog::detail::format_payload(mixed, text, lo, false, hi, '\0', "abc", printable.c_str(), empty) == record);
+        out = "prefix";
+        CHECK(chlog::detail::format_bare_fields(out, mixed, text, lo, false, hi, '\0', "abc", printable.c_str(), empty));
+        CHECK(out == "prefix" + record);
         CHECK(chlog::detail::format_payload("[{:*^4096}]", printable) ==
               reference_format_value("[{:*^4096}]", printable));
     }
@@ -1843,6 +1876,50 @@ void fastformat_tests() {
         CHECK(!chlog::detail::format_padded_string(output, text, "text"));
         CHECK(output == "kept");
     }
+    // Exercise both emitters against the selected backend, including a
+    // borrowed payload much larger than the numeric scratch space.
+    auto check_record = [](std::string_view text, const auto&... args) {
+        CHECK((chlog::detail::padded_candidate<decltype(args)...>(text)));
+        const auto expected = reference_format(text, args...);
+        std::string out = "discard";
+        CHECK(chlog::detail::format_padded_record(out, text, args...));
+        CHECK(out == expected);
+        CHECK(chlog::detail::vformat_payload(text, args...) == expected);
+        chlog::detail::padded_record record;
+        CHECK(record.parse(text, args...));
+        std::string buffer(record.size(), '\0');
+        chlog::detail::write_padded_string(buffer.data(), record.literals(), record.value, record.plan);
+        CHECK(buffer == expected);
+    };
+    for (auto n : {0u, 8u, 22u, 23u, 64u, 177u, 178u, 1024u, 2033u, 2034u, 4096u, 8177u, 8178u, 16384u}) {
+        std::string value(n, 'p');
+        check_record("[{:>{}}] {:08x}", value, n + 4, 42);
+        check_record("{:^{}}:{:016X}", std::string_view(value), 11, UINT64_MAX);
+        check_record("prefix {:*^14} id={:05d} {}", value, 42, INT64_MIN);
+        check_record("{:08x} {:.3f} {:>8}", 42, 1.2345, value);
+    }
+    check_record("{:{}}", "left", 65535);
+    check_record("{} {:.0f} {:*^12}", INT64_MIN, -0.0, "text");
+    check_record("{:08d} {:.18f} {:>8}", 123, (std::numeric_limits<float>::min)(), "v");
+    check_record(std::string(254, 'p') + "{}{:>8}", 42, "x");
+    auto decline_record = [](std::string_view text, const auto&... args) {
+        std::string out = "kept";
+        CHECK(!chlog::detail::format_padded_record(out, text, args...));
+        CHECK(out == "kept");
+    };
+    decline_record(std::string(255, 'p') + "{}{:>8}", 42, "x");
+    decline_record("[{:>{}}] {:08x}", "abc", -1, 42);
+    decline_record("[{:>{}}] {:08x}", "abc", 65536u, 42);
+    decline_record("[{:>{}}] {:08x}", "abc", 4, -1);
+    decline_record("[{:>{}}] {:08x}", "a\0b", 4, 42);
+    decline_record("[{:>{}}] {:08x}", static_cast<const char*>(nullptr), 4, 42);
+    decline_record("[{:>{}}]", "abc", 4, 42);
+    decline_record("{:>{}} {}", "abc", 4);
+    decline_record("{:.3f} {:>8}", std::numeric_limits<double>::infinity(), "v");
+    decline_record("{:.03f} {:>8}", 1.25, "v");
+    decline_record("{1} {0:>8}", 42, "v");
+    decline_record("{{}} {} {:>8}", 42, "v");
+    decline_record("{:#x} {:>8}", 42, "v");
     for (int mode = 0; mode < 4; ++mode) {
         auto cfg = config(); cfg.async.enabled = mode == 2; cfg.parallel_sinks = mode == 3;
         cfg.async.drop_when_full = false; cfg.sink_pool_size = 2;
@@ -1859,6 +1936,12 @@ void fastformat_tests() {
             logger.info(std::string_view("prefix {} suffix"), std::string_view(value));
             expected.push_back(reference_format_value("[{:*^1031}]", value));
             logger.info("[{:*^1031}]", value);
+            expected.push_back(reference_format_value("[{:>{}}] {:08x}", value, 1030, 42));
+            logger.info("[{:>{}}] {:08x}", value, 1030, 42);
+            expected.push_back(reference_format_value("{:>16} {}", value, 42));
+            logger.info(std::string_view("{:>16} {}"), value, 42);
+            expected.push_back(reference_format_value("{:08x} {:.3f} {:>8}", 42, -1.25, value));
+            logger.info(std::string_view("{:08x} {:.3f} {:>8}"), 42, -1.25, value);
             expected.push_back(reference_format_value("[{:>1030}]", value));
             logger.info(std::string_view("[{:>1030}]"), std::move(value));
         }
@@ -1893,6 +1976,13 @@ void fastformat_tests() {
         check(static_cast<signed char>(-1));
         check((std::numeric_limits<std::int64_t>::min)());
         check((std::numeric_limits<std::uint64_t>::max)());
+        for (auto length : {3u, 2030u, 8192u, 16384u}) {
+            std::string path(length, 'x');
+            path[length / 2] = '\0';
+            const auto status = (std::numeric_limits<std::int64_t>::min)();
+            expected.push_back(reference_format_value("id={} path={} status={}", 42, path, status));
+            logger.info("id={} path={} status={}", 42, path, status);
+        }
         logger.shutdown();
         CHECK(logger.stats().errors == 0 && output->events.size() == expected.size());
         for (const auto& event : output->events) CHECK(event.payload == expected.at(event.seq));
@@ -2013,6 +2103,10 @@ void fastformat_tests() {
             if (chlog::detail::format_bare_fields(fast, text, 42))
                 CHECK(fast == "prefix" + reference_format_value(text, 42));
             else CHECK(fast == "prefix");
+            fast = "prefix";
+            if (chlog::detail::format_bare_fields(fast, text, "xyz"))
+                CHECK(fast == "prefix" + reference_format_value(text, "xyz"));
+            else CHECK(fast == "prefix");
         }
     }
 
@@ -2109,6 +2203,8 @@ void fastformat_tests() {
     // formatter still decides what it reports.
     const char* null_string = nullptr;
     declined("{}", null_string);
+    declined("prefix {} suffix", null_string);
+    declined("{} {} {}", 42, null_string, true);
 
     // The owning formatter and the runtime-format overload use the same fast
     // path, and it must agree with the general formatter through the public API.
@@ -2173,9 +2269,11 @@ void fastformat_tests() {
         logger.add_sink(output);
         std::string missing_argument = "a {} b {}";
         logger.info(missing_argument, 1);
+        logger.info(std::string_view("[{:>{}}] {:08x}"), "abc", -1, 42);
         logger.shutdown();
         CHECK(output->lines.at(0) == "a {} b {}");
-        CHECK(logger.stats().errors == 1);
+        CHECK(output->lines.at(1) == "[{:>{}}] {:08x}");
+        CHECK(logger.stats().errors == 2);
     }
     // A format spec outside the accepted grammar still formats correctly.
     {

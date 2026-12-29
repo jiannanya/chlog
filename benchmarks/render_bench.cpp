@@ -133,6 +133,37 @@ int owned_allocations() {
     return 0;
 }
 
+// Compare a fresh escaped string with the reusable sink buffer. Keep the
+// reference encoder independent of the block and capacity heuristics.
+int json_allocations() {
+    constexpr unsigned calls = 96;
+    for (auto size : {64u, 1024u, 4096u, 16384u}) {
+        std::string input(size, 'x'), expected;
+        for (std::size_t i = 0; i < size; ++i) {
+            input[i] = static_cast<char>(i % 32);
+            chlog::detail::append_json_escape(expected, static_cast<unsigned char>(input[i]));
+        }
+        for (bool owned : {false, true}) {
+            const auto check = [&] {
+                if (owned) return chlog::json_escape(input) == expected;
+                chlog::detail::text_buffer buffer;
+                chlog::detail::append_json_escaped(buffer, input);
+                return buffer.view() == expected;
+            };
+            if (!check()) return 1;
+            allocation_count = allocated_bytes = 0;
+            track_allocations = true;
+            bool valid = true;
+            for (unsigned i = 0; i < calls; ++i) valid &= check();
+            track_allocations = false;
+            if (!valid) return 1;
+            std::cout << "JSON size=" << size << " owned=" << owned << " calls=" << calls
+                      << " allocations=" << allocation_count << " allocated_bytes=" << allocated_bytes << '\n';
+        }
+    }
+    return 0;
+}
+
 // Measure only warmed sink calls. Preparing the event, flushing, and checking
 // the delivered bytes stay outside the allocation counters.
 int file_allocations(const std::filesystem::path& directory) {
@@ -214,6 +245,7 @@ int pattern_allocations(const std::filesystem::path& directory) {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--string-allocations") return string_allocations();
     if (argc == 2 && std::string_view(argv[1]) == "--owned-allocations") return owned_allocations();
+    if (argc == 2 && std::string_view(argv[1]) == "--json-allocations") return json_allocations();
     const auto directory = std::filesystem::temp_directory_path() /
         ("chlog-allocation-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     if (!std::filesystem::create_directory(directory)) throw std::runtime_error("benchmark directory exists");
@@ -252,7 +284,9 @@ int main(int argc, char** argv) {
         if (allocated_bytes != (capacity > 4096 ? capacity : 0)) return 1;
         file.close();
     }
-    for (auto size : {64u, 1024u, 16384u}) {
+    // The complete record adds 15 bytes. Exercise the last reusable byte
+    // of the 8 KiB block and the first byte beyond it.
+    for (auto size : {64u, 1024u, 8177u, 8178u, 16384u}) {
         chlog::logger_config config;
         config.single_threaded = true;
         config.pattern = "{msg}";

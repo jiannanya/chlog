@@ -345,7 +345,7 @@ struct reserve_tail_aware<T, std::void_t<decltype(std::declval<T&>().reserve_tai
 template <class T>
 inline constexpr bool has_reserve_tail = reserve_tail_aware<T>::value;
 
-template <class Output, class T>
+template <bool AfterFirst = false, class Output, class T>
 inline void append_bare_value(Output& out, const T& value) {
     using U = std::remove_cvref_t<T>;
     if constexpr (std::is_same_v<U, bool>) {
@@ -360,10 +360,13 @@ inline void append_bare_value(Output& out, const T& value) {
         const auto size = std::char_traits<char>::length(text);
         if (size) buffer_append(out, text, size);
     } else if constexpr (has_reserve_tail<Output>) {
-        // 64 bytes cover any value std::to_chars accepts here, including the
-        // longest shortest-round-trip floating-point form.
-        auto* digits = out.reserve_tail(64);
-        const auto result = std::to_chars(digits, digits + 64, value);
+        // After a long field, asking for 64 bytes can exhaust the growth
+        // headroom even for a short suffix. Allow for one leading digit
+        // beyond digits10 and a sign. Keep the single-field path unchanged.
+        constexpr auto room = AfterFirst && std::is_integral_v<U>
+            ? std::numeric_limits<U>::digits10 + 2 : 64;
+        auto* digits = out.reserve_tail(room);
+        const auto result = std::to_chars(digits, digits + room, value);
         out.commit_tail(static_cast<std::size_t>(result.ptr - digits));
     } else {
         char digits[64];
@@ -402,7 +405,7 @@ inline bool bare_arguments_valid(const Args&... args) noexcept {
 template <class Output, class... Args, std::size_t... I>
 inline void emit_bare_fields_impl(Output& out, const char* text, const bare_run* runs,
                                   std::index_sequence<I...>, const Args&... args) {
-    ((append_literal(out, text, runs[I]), append_bare_value(out, args)), ...);
+    ((append_literal(out, text, runs[I]), append_bare_value<(I != 0)>(out, args)), ...);
     append_literal(out, text, runs[sizeof...(Args)]);
 }
 
@@ -501,10 +504,69 @@ inline void emit_string_fields(Output& out, std::string_view text, const bare_ru
     if constexpr (!owned) out.commit_tail(length);
 }
 
+// For mixed text and integer fields, convert each number once and
+// measure C strings once before reserving the complete record.
+template <class T>
+inline constexpr bool bare_text = plain_string_argument<T> ||
+    std::is_pointer_v<std::remove_cvref_t<T>> || std::is_array_v<std::remove_cvref_t<T>>;
+
+// A terminal string can grow the result directly. Measure longer
+// argument lists when a variable-length string precedes another field.
+template <class... Args>
+inline constexpr bool measure_mixed_fields = [] {
+    if constexpr (sizeof...(Args) >= 3 && sizeof...(Args) <= bare_max_fields &&
+                  ((bare_text<Args> || std::is_integral_v<Args>) && ...)) {
+        constexpr bool text[] = {(plain_string_argument<Args> || std::is_pointer_v<Args>)...};
+        for (std::size_t i = 0; i + 1 < sizeof...(Args); ++i)
+            if (text[i]) return true;
+    }
+    return false;
+}();
+
+template <class T, bool Text = bare_text<T>>
+struct measured_field {
+    char digits[std::numeric_limits<T>::digits10 + 2];
+    std::string_view get(T value) noexcept {
+        if constexpr (std::is_same_v<std::remove_cv_t<T>, bool>) return value ? "true" : "false";
+        else if constexpr (std::is_same_v<std::remove_cv_t<T>, char>) {
+            digits[0] = value;
+            return {digits, 1};
+        } else {
+            auto* last = std::to_chars(digits, digits + sizeof(digits), value).ptr;
+            return {digits, static_cast<std::size_t>(last - digits)};
+        }
+    }
+};
+
+template <class T>
+struct measured_field<T, true> {
+    std::string_view get(const T& value) noexcept { return std::string_view(value); }
+};
+
 template <class Output, class... Args>
 inline bool format_bare_fields(Output& out, std::string_view text, const Args&... args) {
     constexpr auto max_runs = (std::min)(sizeof...(Args), bare_max_fields) + 1;
     bare_run runs[max_runs];
+    if constexpr (std::is_same_v<Output, std::string> && sizeof...(Args) == 1 &&
+                  (bare_text<Args> && ...)) {
+        // Do not measure a C string until both the pointer and the format
+        // are valid. A terminal field needs no suffix plan.
+        if (!bare_arguments_valid(args...) || text.size() > 0xFFFFFFFFu) return false;
+        if (text == "{}") {
+            out.append(std::string_view(args)...);
+            return true;
+        }
+        if (text.ends_with("{}")) {
+            const auto prefix = text.substr(0, text.size() - 2);
+            if (!has_no_braces(prefix)) return false;
+            out.append(prefix);
+            out.append(std::string_view(args)...);
+            return true;
+        }
+        if (!plan_bare_arguments<1>(text, runs)) return false;
+        emit_string_fields(out, text, runs, std::string_view(args)...);
+        return true;
+    }
     if (!plan_bare_arguments<sizeof...(Args)>(text, runs)) return false;
     if (!bare_arguments_valid(args...)) return false;
     if constexpr (std::is_same_v<Output, std::string> && one_integer_field<Args...>) {
@@ -517,6 +579,10 @@ inline bool format_bare_fields(Output& out, std::string_view text, const Args&..
     if constexpr (std::is_same_v<Output, std::string> && sizeof...(Args) > 1 &&
                   (plain_string_argument<Args> && ...)) {
         emit_string_fields(out, text, runs, args...);
+        return true;
+    } else if constexpr (std::is_same_v<Output, std::string> && measure_mixed_fields<Args...>) {
+        // The temporary digit buffers live through the entire emission.
+        emit_string_fields(out, text, runs, measured_field<Args>{}.get(args)...);
         return true;
     }
     emit_bare_fields(out, text.data(), runs, args...);
@@ -593,6 +659,7 @@ inline bool basic_han_width(std::string_view value, std::size_t& columns) noexce
     return true;
 }
 
+template <bool Last = true>
 inline bool plan_padded_field(std::string_view text, std::string_view value, std::size_t begin,
                               padded_string_plan& plan) noexcept {
     if (text.size() - begin < 4 || text[begin + 1] != ':') return false;
@@ -615,7 +682,10 @@ inline bool plan_padded_field(std::string_view text, std::string_view value, std
         if (width > 65535) return false;
         ++pos;
     }
-    if (pos == text.size() || text[pos] != '}' || !has_no_braces(text.substr(pos + 1))) return false;
+    if (pos == text.size() || text[pos] != '}') return false;
+    if constexpr (Last) {
+        if (!has_no_braces(text.substr(pos + 1))) return false;
+    }
     auto columns = value.size();
     if (!value.empty() && static_cast<unsigned char>(value.front()) >= 128) {
         if constexpr (!unicode_padding) return false;
@@ -625,6 +695,14 @@ inline bool plan_padded_field(std::string_view text, std::string_view value, std
     const auto left = alignment == '>' ? padding : alignment == '^' ? padding / 2 : 0;
     plan = {begin, pos + 1, static_cast<padded_string_plan::padding_size>(left), static_cast<padded_string_plan::padding_size>(padding - left), fill};
     return true;
+}
+
+// Include both literal spans and the padding before reserving any space.
+inline std::size_t padded_size(std::size_t literals, std::string_view value, std::size_t padding) {
+    constexpr auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+    if (value.size() > limit - padding || literals > limit - padding - value.size())
+        throw std::length_error("chlog: rendered record too large");
+    return literals + padding + value.size();
 }
 
 // Single-byte delimiters need no variable-length append.
@@ -713,6 +791,178 @@ inline bool format_owned_string(std::string& out, std::string_view text, std::st
     return true;
 }
 
+// A single padded string before or after numeric fields. A leading
+// string can take its width from the next argument. Other field orders
+// and explicit indexing stay with the backend.
+template <class T>
+inline constexpr bool padded_argument = (bare_field_argument<T> && (bare_text<T> || one_integer_field<T>)) ||
+    ((std::is_same_v<T, float> || std::is_same_v<T, double>) &&
+     requires(char* p, T value) { std::to_chars(p, p, value, std::chars_format::fixed, 0); });
+
+enum class padded_layout { none, leading, trailing };
+template <class... Args>
+inline constexpr auto padded_layout_for = [] {
+    if constexpr (sizeof...(Args) >= 2 && sizeof...(Args) <= bare_max_fields &&
+                  (padded_argument<std::remove_cvref_t<Args>> && ...) &&
+                  (0 + ... + int(bare_text<Args>)) == 1) {
+        constexpr bool strings[] = {bare_text<Args>...};
+        if (strings[sizeof...(Args) - 1]) return padded_layout::trailing;
+        if (strings[0] && !(std::is_floating_point_v<std::remove_cvref_t<Args>> || ...))
+            return padded_layout::leading;
+    }
+    return padded_layout::none;
+}();
+
+template <class... Args>
+inline bool padded_candidate(std::string_view text) noexcept {
+    if constexpr (padded_layout_for<Args...> == padded_layout::trailing) {
+        return text.size() >= 6 && text.back() == '}' &&
+            static_cast<unsigned>(text[text.size() - 2] - '0') <= 9;
+    } else if constexpr (padded_layout_for<Args...> == padded_layout::leading) {
+        if (text.size() < 5) return false;
+        const auto p = first_brace(text);
+        return text.size() - p >= 5 && text[p + 1] == ':' && text[p + 2] != '}';
+    } else return false;
+}
+
+// Only the numeric fields and literal spans use scratch space. Keep the
+// potentially long string borrowed and reuse the single-field emitter.
+struct padded_record {
+    char storage[256];
+    std::size_t used = 0;
+    std::string_view value;
+    padded_string_plan plan;
+    char pending = 0; // Alignment waiting for a dynamic width.
+
+    bool append(std::string_view s) noexcept {
+        if (s.size() > sizeof(storage) - used) return false;
+        copy_bytes(storage + used, s.data(), s.size());
+        used += s.size();
+        return true;
+    }
+
+    static bool parse_number(std::string_view& s, unsigned& n) noexcept {
+        if (s.empty() || static_cast<unsigned>(s.front() - '0') > 9) return false;
+        n = 0;
+        do {
+            n = n * 10 + static_cast<unsigned>(s.front() - '0');
+            if (n > 255) return false;
+            s.remove_prefix(1);
+        } while (!s.empty() && static_cast<unsigned>(s.front() - '0') <= 9);
+        return true;
+    }
+
+    template <class T>
+    bool parse_field(std::string_view& text, const T& arg) {
+        if (pending) {
+            if constexpr (std::is_same_v<T, int> || std::is_same_v<T, unsigned>) {
+                if (arg < 1 || arg > 65535) return false;
+                const auto width = static_cast<std::size_t>(arg);
+                const auto extra = width > value.size() ? width - value.size() : 0;
+                const auto left = pending == '>' ? extra : pending == '^' ? extra / 2 : 0;
+                plan.left = static_cast<padded_string_plan::padding_size>(left);
+                plan.right = static_cast<padded_string_plan::padding_size>(extra - left);
+                pending = 0;
+                return true;
+            }
+            return false;
+        }
+        const auto pos = first_brace(text);
+        if (text.size() - pos < 2 || text[pos] != '{' || !append(text.substr(0, pos))) return false;
+        text.remove_prefix(pos);
+        if constexpr (bare_text<T>) {
+            if (text.size() < 4 || !text.starts_with("{:") || !bare_argument_valid(arg)) return false;
+            if constexpr (std::is_array_v<T>) {
+                // Backends differ on embedded NULs in arrays. Require the
+                // first terminator to be the final byte of a known extent.
+                constexpr auto n = std::extent_v<T>;
+                if constexpr (n == 0) return false;
+                else {
+                    if (std::char_traits<char>::find(arg, n, '\0') != arg + n - 1) return false;
+                    value = {arg, n - 1};
+                }
+            } else value = std::string_view(arg);
+            const char c = text[2];
+            const auto body = c == '<' || c == '>' || c == '^' ? 3u : 2u;
+            if (text.substr(body).starts_with("{}}")) {
+                if (!printable_ascii(value)) return false;
+                pending = body == 2 ? '<' : c;
+                text.remove_prefix(body + 3);
+            } else {
+                if (!plan_padded_field<false>(text, value, 0, plan)) return false;
+                text.remove_prefix(plan.suffix);
+            }
+            plan.prefix = plan.suffix = used;
+            return true;
+        } else {
+            if (text[1] != ':' && text[1] != '}') return false;
+            text.remove_prefix(text[1] == ':' ? 2 : 1);
+            auto* first = storage + used;
+            auto* end = storage + sizeof(storage);
+            if constexpr (std::is_floating_point_v<T>) {
+                if (!text.starts_with('.') || !std::isfinite(arg)) return false;
+                text.remove_prefix(1);
+                unsigned precision;
+                // Do not accept arbitrarily long runs of leading zeroes.
+                if (text.starts_with('0') && !text.starts_with("0f}")) return false;
+                if (!parse_number(text, precision) || precision > 18 || !text.starts_with("f}")) return false;
+                text.remove_prefix(2);
+                auto r = std::to_chars(first, end, arg, std::chars_format::fixed, static_cast<int>(precision));
+                if (r.ec != std::errc{}) return false;
+                used += static_cast<std::size_t>(r.ptr - first);
+            } else {
+                unsigned width = 0;
+                if (text.starts_with('0')) {
+                    text.remove_prefix(1);
+                    if (text.starts_with('0') || !parse_number(text, width)) return false;
+                    if constexpr (std::is_signed_v<T>) {
+                        if (arg < 0) return false;
+                    }
+                }
+                const bool upper = text.starts_with('X');
+                const bool hex = upper || text.starts_with('x');
+                if (hex || text.starts_with('d')) text.remove_prefix(1);
+                if (!text.starts_with('}')) return false;
+                text.remove_prefix(1);
+                if (width > sizeof(storage) - used) return false;
+                auto r = std::to_chars(first, end, arg, hex ? 16 : 10);
+                if (r.ec != std::errc{}) return false;
+                if (upper) {
+                    for (auto* p = first; p != r.ptr; ++p)
+                        if (*p >= 'a' && *p <= 'f') *p = static_cast<char>(*p - 'a' + 'A');
+                }
+                const auto count = static_cast<std::size_t>(r.ptr - first);
+                if (count < width) {
+                    std::memmove(first + (width - count), first, count);
+                    std::memset(first, '0', width - count);
+                }
+                used += (std::max)(std::size_t{width}, count);
+            }
+            return true;
+        }
+    }
+
+    template <class... Args>
+    bool parse(std::string_view text, const Args&... args) {
+        // Neither the destination nor the logger is touched on rejection.
+        return (parse_field(text, args) && ...) && !pending && has_no_braces(text) && append(text);
+    }
+
+    std::size_t size() const { return padded_size(used, value, plan.left + plan.right); }
+
+    std::string_view literals() const noexcept { return {storage, used}; }
+};
+
+template <class... Args>
+inline bool format_padded_record(std::string& out, std::string_view text, const Args&... args) {
+    padded_record record;
+    if (!record.parse(text, args...)) return false;
+    out.clear();
+    out.reserve(record.size());
+    emit_padded_string(out, record.literals(), record.value, record.plan);
+    return true;
+}
+
 // Format into the event's final owning string. Bare fields and literal/string
 // messages avoid returning and then moving another small-string buffer.
 template <class... Args>
@@ -730,6 +980,10 @@ inline void format_payload_to(std::string& out, format_string<Args...> fmt, Args
     } else if constexpr (bare_field_arguments<Args...>) {
         out.clear();
         if (format_bare_fields(out, format_view<Args...>(fmt), args...)) return;
+    }
+    if constexpr (padded_layout_for<Args...> != padded_layout::none) {
+        const auto text = format_view<Args...>(fmt);
+        if (padded_candidate<Args...>(text) && format_padded_record(out, text, args...)) return;
     }
 #if defined(CHLOG_USE_FMT)
     out = fmt::format(fmt, std::forward<Args>(args)...);
@@ -751,6 +1005,9 @@ inline void vformat_payload_to(std::string& out, std::string_view fmt, Args&&...
     } else if constexpr (bare_field_arguments<Args...>) {
         out.clear();
         if (format_bare_fields(out, fmt, args...)) return;
+    }
+    if constexpr (padded_layout_for<Args...> != padded_layout::none) {
+        if (padded_candidate<Args...>(fmt) && format_padded_record(out, fmt, args...)) return;
     }
 #if defined(CHLOG_USE_FMT)
     out = fmt::vformat(fmt::string_view(fmt.data(), fmt.size()), fmt::make_format_args(args...));
@@ -1075,6 +1332,7 @@ inline void recycle_block(char* block, std::size_t size) noexcept {
 class text_buffer {
 public:
     static constexpr std::size_t inline_capacity = 2048;
+    static constexpr std::size_t growth_headroom = 64;
     using value_type = char;
     text_buffer() = default;
     text_buffer(const text_buffer&) = delete;
@@ -1105,6 +1363,9 @@ public:
         if (count > capacity_ - size_) grow(count);
         return data_ + size_;
     }
+    char* available_tail(std::size_t count) noexcept {
+        return count <= capacity_ - size_ ? data_ + size_ : nullptr;
+    }
     void commit_tail(std::size_t count) noexcept { size_ += count; }
 private:
     void grow(std::size_t extra) {
@@ -1112,7 +1373,7 @@ private:
         if (extra > limit - size_) throw std::length_error("chlog: rendered record too large");
         const auto required = size_ + extra;
         // Leave room for the newline and small suffixes after a large payload.
-        const auto next = (std::max)(required + (std::min)(std::size_t{64}, limit - required),
+        const auto next = (std::max)(required + (std::min)(growth_headroom, limit - required),
                                     capacity_ + (std::min)(capacity_ / 2, limit - capacity_));
         std::size_t reused = 0;
         // Reuse asks only for the bytes actually needed, not for the growth
@@ -1169,18 +1430,19 @@ inline void fill_padding(char* dest, char fill, std::size_t count) noexcept {
     }
 }
 
-// A view sink renders into one contiguous span. Check the complete size before
-// reserving so an oversized field fails before any bytes are committed.
-inline void emit_padded_string(text_buffer& out, std::string_view text, std::string_view value,
-                               const padded_string_plan& plan) {
+// Compile a single write for each destination. A raw span already has
+// exactly the required room. A growing buffer reserves its own tail.
+template <class Destination>
+inline void write_padded_string(Destination* out, std::string_view text, std::string_view value,
+                                const padded_string_plan& plan) {
     const auto suffix = text.size() - plan.suffix;
-    const auto literals = plan.prefix + suffix;
     const std::size_t padding = plan.left + plan.right;
-    constexpr auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
-    if (value.size() > limit - padding || literals > limit - padding - value.size())
-        throw std::length_error("chlog: rendered record too large");
-    const auto size = literals + padding + value.size();
-    auto* dest = out.reserve_tail(size);
+    std::size_t size = 0;
+    char* dest;
+    if constexpr (std::is_same_v<Destination, text_buffer>) {
+        size = padded_size(plan.prefix + suffix, value, padding);
+        dest = out->reserve_tail(size);
+    } else dest = out;
     copy_bytes(dest, text.data(), plan.prefix);
     dest += plan.prefix;
     const auto field_size = padding + value.size();
@@ -1194,7 +1456,12 @@ inline void emit_padded_string(text_buffer& out, std::string_view text, std::str
         fill_padding(dest + plan.left + value.size(), plan.fill, plan.right);
     }
     copy_bytes(dest + field_size, text.data() + plan.suffix, suffix);
-    out.commit_tail(size);
+    if constexpr (std::is_same_v<Destination, text_buffer>) out->commit_tail(size);
+}
+
+inline void emit_padded_string(text_buffer& out, std::string_view text, std::string_view value,
+                               const padded_string_plan& plan) {
+    write_padded_string(&out, text, value, plan);
 }
 
 // The rendering helpers below are declared with the fast-formatting group much
@@ -1706,6 +1973,53 @@ inline void append_sparse_json_escape(Output& out, std::string_view plain, unsig
     }
 }
 
+inline std::size_t json_escaped_size(std::string_view s) {
+    constexpr auto limit = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
+    if (s.size() > limit / 6) return s.size(); // Fall back to normal growth for extreme inputs.
+    std::size_t size = s.size();
+    std::size_t i = 0;
+#if defined(CHLOG_DETAIL_JSON_SSE2)
+    // Bytes 8 through 13 except vertical tab have short escapes.
+    const auto zero = _mm_setzero_si128();
+    for (; s.size() - i >= 16; i += 16) {
+        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data() + i));
+        const auto controls = _mm_cmpeq_epi8(_mm_subs_epu8(bytes, _mm_set1_epi8(31)), zero);
+        const auto offset = _mm_sub_epi8(bytes, _mm_set1_epi8(8));
+        const auto letters = _mm_cmpeq_epi8(_mm_subs_epu8(offset, _mm_set1_epi8(5)), zero);
+        const auto simple = _mm_andnot_si128(_mm_cmpeq_epi8(bytes, _mm_set1_epi8(11)), letters);
+        const auto flags = json_escape_flags(s.data() + i);
+        size += std::popcount(static_cast<unsigned>(_mm_movemask_epi8(flags)));
+        size += 4 * std::popcount(static_cast<unsigned>(_mm_movemask_epi8(_mm_andnot_si128(simple, controls))));
+    }
+#else
+    // Controls add five bytes except for the five short escapes.
+    // Table indices >= 32 produce zero. Subtracting a quote or backslash
+    // mask (0xff) adds one in that lane.
+    const uint8x16x2_t extra = {{
+        {5, 5, 5, 5, 5, 5, 5, 5, 1, 1, 1, 5, 1, 1, 5, 5},
+        vdupq_n_u8(5)
+    }};
+    for (; s.size() - i >= 16; i += 16) {
+        const auto bytes = vld1q_u8(reinterpret_cast<const unsigned char*>(s.data() + i));
+        const auto special = vorrq_u8(vceqq_u8(bytes, vdupq_n_u8(34)), vceqq_u8(bytes, vdupq_n_u8(92)));
+        size += vaddlvq_u8(vsubq_u8(vqtbl2q_u8(extra, bytes), special));
+    }
+#endif
+    for (; i < s.size(); ++i) size += json_byte_encodings[static_cast<unsigned char>(s[i])].length - 1;
+    return size;
+}
+
+// Sample one vector before scanning a dense string twice. When rendering a
+// full event, small expansions can fit in the existing metadata allowance.
+inline bool json_dense_prefix(std::string_view s) noexcept {
+    const auto flags = json_escape_flags(s.data());
+#if defined(CHLOG_DETAIL_JSON_SSE2)
+    return std::popcount(static_cast<unsigned>(_mm_movemask_epi8(flags))) >= 3;
+#else
+    return vaddvq_u8(vshrq_n_u8(flags, 7)) >= 3;
+#endif
+}
+
 template <class Output>
 #if defined(_MSC_VER)
 __declspec(noinline)
@@ -1715,17 +2029,44 @@ __attribute__((noinline))
 inline void append_dense_json_block(Output& out, std::string_view s, std::size_t begin, std::size_t pos) {
     if (pos != begin) out.append(s.data() + begin, pos - begin);
     const char* input = s.data() + pos;
-    // Each encoding occupies at most six bytes. Copies can overlap the unused
-    // end of a previous encoding, staying inside the scratch buffer even for
-    // the last input byte. Append only the bytes used by the complete block.
+    // Overlapping eight-byte stores write up to two bytes past the
+    // longest encoding. Use the destination only with room for all stores.
     char block[64 * 6 + 2];
-    char* dest = block;
-    for (std::size_t i = 0; i < 64; ++i) {
-        const auto& encoding = json_byte_encodings[static_cast<unsigned char>(input[i])];
-        std::memcpy(dest, &encoding, sizeof(encoding));
-        dest += encoding.length;
+    char* base = block;
+    if constexpr (std::is_base_of_v<text_buffer, Output>) {
+        if (auto* tail = out.available_tail(sizeof(block))) base = tail;
+        else if (s.size() - pos >= sizeof(block) && out.size() <= text_buffer::inline_capacity) {
+            // On the first spill each remaining input byte guarantees at
+            // least one output byte. Keep normal growth near the cache
+            // limit so headroom cannot push a reusable block over it.
+            const auto remaining = json_escaped_size(s.substr(pos));
+            const auto reusable = block_retain_limit - out.size();
+            if (remaining > reusable || remaining <= reusable - text_buffer::growth_headroom)
+                base = out.reserve_tail(remaining);
+        }
     }
-    out.append(block, static_cast<std::size_t>(dest - block));
+    char* dest = base;
+    for (std::size_t i = 0; i < 64; i += 4) {
+        const auto& e0 = json_byte_encodings[static_cast<unsigned char>(input[i + 0])];
+        const auto& e1 = json_byte_encodings[static_cast<unsigned char>(input[i + 1])];
+        const auto& e2 = json_byte_encodings[static_cast<unsigned char>(input[i + 2])];
+        const auto& e3 = json_byte_encodings[static_cast<unsigned char>(input[i + 3])];
+        // Sum lengths in pairs to shorten the dependency between stores.
+        auto* second = dest + (e0.length + e1.length);
+        std::memcpy(dest, &e0, sizeof(e0));
+        std::memcpy(dest + e0.length, &e1, sizeof(e1));
+        std::memcpy(second, &e2, sizeof(e2));
+        std::memcpy(second + e2.length, &e3, sizeof(e3));
+        dest = second + (e2.length + e3.length);
+    }
+    const auto size = static_cast<std::size_t>(dest - base);
+    if constexpr (std::is_base_of_v<text_buffer, Output>) {
+        if (base != block) {
+            out.commit_tail(size);
+            return;
+        }
+    }
+    out.append(block, size);
 }
 
 #endif
@@ -1803,6 +2144,16 @@ inline void append_json_escaped(Output& out, std::string_view s) {
         begin = pos;
     }
     if (pos != begin) out.append(s.data() + begin, pos - begin);
+}
+
+inline std::size_t json_reserve_hint(std::string_view s, [[maybe_unused]] std::size_t slack = 0) {
+#if (defined(__aarch64__) && defined(__ARM_NEON) && !defined(CHLOG_DISABLE_SIMD)) || defined(CHLOG_DETAIL_JSON_SSE2)
+    if (s.size() >= 64 + slack && json_dense_prefix(s)) [[unlikely]] {
+        const auto size = json_escaped_size(s);
+        if (size - s.size() > slack) return size;
+    }
+#endif
+    return s.size();
 }
 } // namespace detail
 
@@ -1909,7 +2260,7 @@ inline const std::string& cached_thread_id(std::thread::id tid) {
 
 inline std::string json_escape(std::string_view s) {
     std::string out;
-    out.reserve(s.size());
+    out.reserve(detail::json_reserve_hint(s));
     detail::append_json_escaped(out, s);
     return out;
 }
@@ -1943,10 +2294,14 @@ inline void append_json_field(Output& out, std::string_view text, const char (&s
 
 template <class Event, class Output>
 inline void render_json_to(const Event& e, Output& out) {
-    if constexpr (std::is_same_v<Output, std::string>)
-        out.reserve(out.size() + 160 + e.name.size() + e.payload.size() +
-                    std::char_traits<char>::length(e.loc.file_name()) +
-                    std::char_traits<char>::length(e.loc.function_name()));
+    if constexpr (std::is_same_v<Output, std::string>) {
+        constexpr std::size_t metadata = 160;
+        const auto base = out.size() + metadata + e.name.size() +
+                          std::char_traits<char>::length(e.loc.file_name()) +
+                          std::char_traits<char>::length(e.loc.function_name());
+        if (base + e.payload.size() > out.capacity())
+            out.reserve(base + json_reserve_hint(e.payload, metadata));
+    }
     out += "{\"ts\":\"";
     out.append(cached_timestamp(e.ts), 23);
     out += "\",\"lvl\":\"";
@@ -3955,6 +4310,9 @@ private:
             } else if constexpr (detail::bare_field_arguments<Args...>) {
                 if (submit_bare(lv, loc, text, args...)) return;
             }
+            if constexpr (detail::padded_layout_for<Args...> != detail::padded_layout::none) {
+                if (detail::padded_candidate<Args...>(text) && submit_padded_record(lv, loc, text, args...)) return;
+            }
             submit_formatted_view(lv, loc, text, [&](auto& buffer) {
 #if defined(CHLOG_USE_FMT)
                 fmt::format_to(std::back_inserter(buffer), fmt, std::forward<Args>(args)...);
@@ -3990,6 +4348,9 @@ private:
                 if (submit_string(lv, loc, fmt, std::string_view(args)...)) return;
             } else if constexpr (detail::bare_field_arguments<Args...>) {
                 if (submit_bare(lv, loc, fmt, args...)) return;
+            }
+            if constexpr (detail::padded_layout_for<Args...> != detail::padded_layout::none) {
+                if (detail::padded_candidate<Args...>(fmt) && submit_padded_record(lv, loc, fmt, args...)) return;
             }
             submit_formatted_view(lv, loc, fmt, [&](auto& buffer) {
 #if defined(CHLOG_USE_FMT)
@@ -4114,6 +4475,48 @@ private:
     // critical path.
     bool inline_dispatch() const noexcept {
         return inline_ok_.load(std::memory_order_relaxed);
+    }
+    template <class... Args>
+    bool submit_padded_record(level lv, const std::source_location& loc, std::string_view text, const Args&... args) {
+        detail::padded_record record;
+        if (!record.parse(text, args...)) return false;
+        // Borrow the existing out-of-line stack buffer for medium records.
+        // Small records and oversized allocations need only a short frame.
+        char local[192];
+        constexpr auto capacity = detail::text_buffer::inline_capacity;
+        if (record.value.size() <= capacity) {
+            const auto size = record.size();
+            if (size > sizeof(local) && size <= capacity) {
+                submit_planned_string<true>(lv, loc, record.literals(), record.value, record.plan);
+                return true;
+            }
+        }
+        log_guard active(*this);
+        if (!active) return true;
+        // Extra headroom could push a reusable fmt block over the limit.
+#if defined(CHLOG_USE_FMT)
+        fmt::basic_memory_buffer<char, 1, detail::buffer_allocator<char>> large;
+#else
+        std::unique_ptr<char[]> large;
+#endif
+        auto message = text;
+        try {
+            const auto size = record.size();
+            char* data = local;
+            if (size > sizeof(local)) {
+#if defined(CHLOG_USE_FMT)
+                large.resize(size);
+                data = large.data();
+#else
+                large.reset(new char[size]);
+                data = large.get();
+#endif
+            }
+            detail::write_padded_string(data, record.literals(), record.value, record.plan);
+            message = {data, size};
+        } catch (...) { error(); }
+        dispatch_view(lv, loc, message, active.sequence);
+        return true;
     }
     template <class Format>
     void submit_formatted_view(level lv, const std::source_location& loc, std::string_view fallback, Format format) {

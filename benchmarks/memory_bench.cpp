@@ -199,7 +199,7 @@ int main(int argc, char** argv) {
     std::printf("SIZES chlog_logger=%zu chlog_sink=%zu chlog_config=%zu chlog_metrics=%zu spdlog_logger=%zu spdlog_sink=%zu\n",
         sizeof(chlog::logger), sizeof(chlog::sink), sizeof(chlog::logger_config), sizeof(chlog::metrics), sizeof(spdlog::logger), sizeof(spdlog::sinks::sink));
     if (argc != 4) {
-        std::fprintf(stderr, "usage: chlog_bench_memory chlog|spdlog sync_st|sync_mt|async|backlog|backlog_format payload_bytes\n"
+        std::fprintf(stderr, "usage: chlog_bench_memory chlog|spdlog sync_st|sync_mt|async|backlog|backlog_format|backlog_mixed|backlog_padded payload_bytes\n"
                             "       chlog_bench_memory chlog|spdlog objects_st|objects_mt object_count\n"
                             "       chlog_bench_memory chlog|spdlog file_st|file_mt file_count (1..128)\n");
         return 2;
@@ -207,7 +207,9 @@ int main(int argc, char** argv) {
     const std::string_view runner = argv[1], mode = argv[2];
     const bool files = mode == "file_st" || mode == "file_mt";
     const bool formatted = mode == "backlog_format";
-    const bool backlog = mode == "backlog" || formatted;
+    const bool mixed = mode == "backlog_mixed";
+    const bool padded = mode == "backlog_padded";
+    const bool backlog = mode == "backlog" || formatted || mixed || padded;
     if ((runner != "chlog" && runner != "spdlog") ||
         (mode != "sync_st" && mode != "sync_mt" && mode != "async" && !backlog && mode != "objects_st" && mode != "objects_mt" && !files)) return 2;
     const bool multiple = files || mode == "objects_st" || mode == "objects_mt";
@@ -224,7 +226,9 @@ int main(int argc, char** argv) {
     // Block the consumer after the first record to measure the capacity
     // of all live messages, including any growth caused by a suffix.
     const auto log_payload = [&](auto& lg) {
-        if (formatted) lg->info("prefix {} suffix", payload);
+        if (mixed) lg->info("id={} path={} status={}", 12345, payload, 200);
+        else if (padded) lg->info("[{:>{}}] {:08x}", payload, static_cast<unsigned>(payload.size()) + 4, 42);
+        else if (formatted) lg->info("prefix {} suffix", payload);
         else lg->info("{}", payload);
     };
     result out;
